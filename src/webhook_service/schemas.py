@@ -62,7 +62,11 @@ class DeliveryDetail(BaseModel):
             status=DeliveryStatus(delivery.status),
             attempt_count=delivery.attempt_count,
             last_http_status=delivery.last_http_status,
-            last_error_category=delivery.last_error_category,
+            last_error_category=(
+                None
+                if delivery.last_error_category is None
+                else ErrorCategory(delivery.last_error_category)
+            ),
             next_attempt_at=delivery.next_attempt_at,
             created_at=delivery.created_at,
             updated_at=delivery.updated_at,

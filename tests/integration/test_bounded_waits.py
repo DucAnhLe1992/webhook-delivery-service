@@ -1,19 +1,28 @@
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
+import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
 from sqlalchemy.exc import IntegrityError, InternalError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
-from webhook_service import schema, signing
+from webhook_service import admin, schema, signing
 from webhook_service.config import Settings
-from webhook_service.db import storage_unavailable
+from webhook_service.db import (
+    DatabaseLimitsMissing,
+    create_db_engine,
+    get_session,
+    storage_unavailable,
+)
 from webhook_service.main import app
 from webhook_service.worker import main as worker
 
@@ -217,3 +226,134 @@ def test_a_migration_waiting_for_a_lock_gives_up_instead_of_holding_up_every_que
         with server.connect() as connection:
             connection.execute(text(f'DROP DATABASE "{url.database}" WITH (FORCE)'))
         server.dispose()
+
+
+@pytest.fixture
+def new_engine(db: Engine) -> Iterator[Engine]:
+    """The emptied test database, through an engine that has not opened a connection yet."""
+    engine = create_db_engine(db.url, Settings(_env_file=None))
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def pooler_drops_the_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """New connections lose the limits on the way, as through PgBouncer told to ignore them."""
+    connect = PGDialect_psycopg.connect
+
+    def without_options(self: PGDialect_psycopg, *cargs: Any, **cparams: Any) -> Any:
+        cparams.pop("options", None)
+        return connect(self, *cargs, **cparams)
+
+    monkeypatch.setattr(PGDialect_psycopg, "connect", without_options)
+
+
+@pytest.fixture
+def pooler_refuses_the_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """New connections are refused as PgBouncer refuses them, and Neon's pooled endpoint."""
+
+    def refuse(self: PGDialect_psycopg, *cargs: Any, **cparams: Any) -> Any:
+        raise psycopg.OperationalError(
+            'connection failed: connection to server at "127.0.0.1", port 6432 failed: '
+            "FATAL:  unsupported startup parameter in options: statement_timeout"
+        )
+
+    monkeypatch.setattr(PGDialect_psycopg, "connect", refuse)
+
+
+def test_a_connection_without_the_limits_is_never_used(new_engine, pooler_drops_the_limits):
+    with pytest.raises(DatabaseLimitsMissing) as error:
+        new_engine.connect()
+
+    assert str(error.value) == (
+        "the database does not apply the time limits the service sets on its sessions "
+        "(statement_timeout is 0 ms, not 5000 ms; lock_timeout is 0 ms, not 2000 ms; "
+        "idle_in_transaction_session_timeout is 0 ms, not 10000 ms). DATABASE_URL may point to "
+        "a connection pooler, such as PgBouncer or Neon's pooled endpoint, which cannot keep "
+        "them. Use a direct (unpooled) connection."
+    )
+    assert storage_unavailable(error.value)
+
+
+def test_the_check_leaves_a_new_connection_outside_any_transaction(new_engine):
+    with new_engine.connect() as connection:
+        status = connection.connection.dbapi_connection.info.transaction_status
+
+    # Otherwise its first statements would run in the check's transaction, and switching it to
+    # autocommit would fail.
+    assert status == psycopg.pq.TransactionStatus.IDLE
+
+
+def test_a_pooler_that_refuses_the_limits_is_named_as_the_likely_cause(
+    new_engine, pooler_refuses_the_limits
+):
+    with pytest.raises(DatabaseLimitsMissing) as error:
+        new_engine.connect()
+
+    assert str(error.value).startswith(
+        "the database refused the time limits the service sets on its sessions (unsupported "
+        "startup parameter in options: statement_timeout). DATABASE_URL may point to a "
+        "connection pooler"
+    )
+
+
+def test_the_api_answers_503_and_is_not_ready_without_the_limits(
+    new_engine, api_key, pooler_drops_the_limits
+):
+    def new_session() -> Iterator[Session]:
+        with Session(new_engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = new_session
+    try:
+        submitted = TestClient(app, headers={"Authorization": f"Bearer {api_key}"}).post(
+            "/deliveries", json=EVENT
+        )
+        ready = TestClient(app).get("/ready")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert submitted.status_code == 503
+    assert ready.status_code == 503
+    # The reason, which "unavailable or too busy" would hide.
+    assert ready.json()["detail"].startswith(
+        "the database does not apply the time limits the service sets on its sessions"
+    )
+
+
+def test_the_worker_does_not_start_without_the_limits(
+    new_engine, monkeypatch, pooler_drops_the_limits
+):
+    settings = Settings(
+        _env_file=None, webhook_secrets=[signing.new_secret()], worker_metrics_port=0
+    )
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker, "get_engine", lambda: new_engine)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(worker, "run", lambda *args: pytest.fail("the worker started"))
+    monkeypatch.setattr(
+        worker.DatabaseErrors, "failed", lambda *args: pytest.fail("it waited, as for an outage")
+    )
+
+    # It exits, rather than wait as for an outage: only a new DATABASE_URL helps.
+    with pytest.raises(SystemExit, match="cannot start: the database does not apply"):
+        worker.main()
+
+
+def test_webhook_admin_says_what_is_wrong_instead_of_showing_a_traceback(
+    new_engine, pooler_drops_the_limits, capsys
+):
+    assert admin.main(["list"], engine=new_engine) == 1
+    assert capsys.readouterr().err.startswith(
+        "webhook-admin: the database does not apply the time limits"
+    )
+
+
+def test_migrations_do_not_run_without_their_lock_timeout(engine, pooler_drops_the_limits):
+    config = Config()
+    config.set_main_option("script_location", str(ROOT / "alembic"))
+    config.attributes["database_url"] = engine.url
+    config.attributes["lock_timeout_seconds"] = 0.3
+
+    with pytest.raises(DatabaseLimitsMissing, match=r"\(lock_timeout is 0 ms, not 300 ms\)"):
+        command.upgrade(config, "head")

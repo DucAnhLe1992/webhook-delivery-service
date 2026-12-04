@@ -2,7 +2,7 @@
 
 Run it with `uv run webhook-worker`. Ctrl+C (or SIGTERM) stops it after the current delivery.
 It waits for the database at startup, and does not start if the database's schema is older
-than this code.
+than this code, or if the database does not apply the service's time limits.
 """
 
 import logging
@@ -18,7 +18,12 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from webhook_service.config import Settings, get_settings
-from webhook_service.db import describe_error, get_engine, storage_unavailable
+from webhook_service.db import (
+    DatabaseLimitsMissing,
+    describe_error,
+    get_engine,
+    storage_unavailable,
+)
 from webhook_service.domain import AttemptOutcome, AttemptResult, DeliveryStatus, ErrorCategory
 from webhook_service.logs import configure_logging
 from webhook_service.metrics import start_metrics_server, stop_metrics_server
@@ -234,13 +239,16 @@ def wait_for_database(engine: Engine, settings: Settings, stop: threading.Event)
 
     Returns False if asked to stop while waiting. A database that is down at startup is waited
     for, as it is later on. A schema that is behind is not: every claim would fail, so the worker
-    could only log the same error on every poll until someone ran the migrations.
+    could only log the same error on every poll until someone ran the migrations. Nor is a
+    database that does not apply the service's time limits, which takes a configuration change.
     """
     database_errors = DatabaseErrors(settings)
     while not stop.is_set():
         try:
             with engine.connect() as connection:
                 problem = schema_problem(connection)
+        except DatabaseLimitsMissing as error:
+            sys.exit(f"The worker cannot start: {error}")
         except Exception as error:
             if not storage_unavailable(error):
                 raise

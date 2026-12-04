@@ -25,7 +25,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
 from webhook_service.config import get_settings
-from webhook_service.db import get_engine
+from webhook_service.db import DatabaseLimitsMissing, get_engine
 from webhook_service.retry import describe_duration
 from webhook_service.services import delivery_service, producer_service
 from webhook_service.signing import new_secret
@@ -120,7 +120,8 @@ def main(argv: Sequence[str] | None = None, engine: Engine | None = None) -> int
                 purge_finished(session, dry_run=args.dry_run)
             else:
                 print_producers(session)
-        except producer_service.ProducerError as error:
+        # Through a pooled DATABASE_URL, for example, which is easy to paste by mistake.
+        except (producer_service.ProducerError, DatabaseLimitsMissing) as error:
             print(f"webhook-admin: {error}", file=sys.stderr)
             return 1
     return 0

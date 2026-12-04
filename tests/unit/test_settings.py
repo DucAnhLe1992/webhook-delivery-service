@@ -9,3 +9,15 @@ def test_retention_may_not_be_shorter_than_the_idempotency_window():
         Settings(_env_file=None, idempotency_window_days=7, retention_days=6)
 
     assert Settings(_env_file=None, idempotency_window_days=7, retention_days=7)
+
+
+@pytest.mark.parametrize("scheme", ["postgresql", "postgres", "postgresql+psycopg"])
+def test_a_database_url_as_hosts_give_it_is_opened_with_psycopg(scheme):
+    query = "?sslmode=require&channel_binding=require"
+    url = f"{scheme}://app:secret@ep-name-123.eu-central-1.aws.neon.tech/neondb{query}"
+
+    settings = Settings(_env_file=None, database_url=url)
+
+    assert str(settings.database_url) == (
+        f"postgresql+psycopg://app:secret@ep-name-123.eu-central-1.aws.neon.tech/neondb{query}"
+    )

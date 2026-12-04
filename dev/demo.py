@@ -179,7 +179,7 @@ class Demo:
         python = sys.executable
         self.receiver = Process(
             "receiver",
-            [python, "dev/receiver.py", "--port", str(receiver_port)]
+            [python, "-m", "webhook_service.receiver", "--port", str(receiver_port)]
             + ["--slow-seconds", str(SLOW_SECONDS)],
             env,
             log_dir,

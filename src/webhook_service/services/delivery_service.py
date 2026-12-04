@@ -4,9 +4,9 @@ import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, Select, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, selectinload
 
@@ -246,18 +246,18 @@ def replay_failed(
     """
     if not delivery_ids and failed_since is None:
         raise ValueError("choose deliveries by ID or by when they failed")
-    chosen = select(
+    candidates = select(
         Delivery.id,
         (func.row_number().over(order_by=(Delivery.created_at, Delivery.id)) - 1).label("place"),
     ).where(Delivery.status == DeliveryStatus.FAILED)
     if delivery_ids:
-        chosen = chosen.where(Delivery.id.in_(delivery_ids))
+        candidates = candidates.where(Delivery.id.in_(delivery_ids))
     if failed_since is not None:
-        chosen = chosen.where(Delivery.updated_at >= failed_since)
+        candidates = candidates.where(Delivery.updated_at >= failed_since)
     if producer_id is not None:
-        chosen = chosen.where(Delivery.producer_id == producer_id)
-    chosen = chosen.subquery()
-    due = func.now()
+        candidates = candidates.where(Delivery.producer_id == producer_id)
+    chosen = candidates.subquery()
+    due: ColumnElement[datetime] = func.now()
     if per_second is not None:
         due = due + chosen.c.place * timedelta(seconds=1 / per_second)
     replayed = session.execute(
@@ -276,7 +276,7 @@ def replay_failed(
     return [delivery_id for delivery_id, _ in sorted(replayed, key=lambda row: row.place)]
 
 
-def finished_before(older_than: timedelta):
+def finished_before(older_than: timedelta) -> Select[uuid.UUID]:
     """Deliveries that were delivered or failed, and have not changed for `older_than`."""
     return select(Delivery.id).where(
         Delivery.status.in_([DeliveryStatus.DELIVERED, DeliveryStatus.FAILED]),
@@ -285,7 +285,8 @@ def finished_before(older_than: timedelta):
 
 
 def count_finished_before(session: Session, older_than: timedelta) -> int:
-    return session.scalar(select(func.count()).select_from(finished_before(older_than).subquery()))
+    finished = finished_before(older_than).subquery()
+    return session.execute(select(func.count()).select_from(finished)).scalar_one()
 
 
 def purge_finished(session: Session, *, older_than: timedelta, batch_size: int = 1000) -> int:
@@ -298,14 +299,18 @@ def purge_finished(session: Session, *, older_than: timedelta, batch_size: int =
     deleted = 0
     while True:
         batch = finished_before(older_than).limit(batch_size).with_for_update(skip_locked=True)
-        count = session.execute(
-            delete(Delivery)
-            .where(Delivery.id.in_(batch.scalar_subquery()))
-            .execution_options(synchronize_session=False)
+        # A DELETE gives a CursorResult, which has the number of rows it deleted.
+        result = cast(
+            CursorResult[Any],
+            session.execute(
+                delete(Delivery)
+                .where(Delivery.id.in_(batch.scalar_subquery()))
+                .execution_options(synchronize_session=False)
+            ),
         )
         session.commit()
-        deleted += count.rowcount
-        if count.rowcount < batch_size:
+        deleted += result.rowcount
+        if result.rowcount < batch_size:
             return deleted
 
 
@@ -327,7 +332,9 @@ def queue_snapshot(session: Session) -> QueueSnapshot:
             func.count().filter(Delivery.status == DeliveryStatus.PROCESSING),
         ).where(Delivery.status.in_([DeliveryStatus.PENDING, DeliveryStatus.PROCESSING]))
     ).one()
-    failed = session.scalar(select(func.count()).where(Delivery.status == DeliveryStatus.FAILED))
+    failed = session.execute(
+        select(func.count()).where(Delivery.status == DeliveryStatus.FAILED)
+    ).scalar_one()
     session.commit()
     return QueueSnapshot(
         due=unfinished[0],

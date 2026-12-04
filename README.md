@@ -10,8 +10,9 @@ The focus is explicit, tested guarantees rather than the number of endpoints: wh
 crash, what can be repeated, and what happens when the receiver is slow, down or answers with an
 error.
 
-**Stack:** Python 3.12+, FastAPI, Pydantic, PostgreSQL 18, SQLAlchemy 2, Alembic,
-[HTTPX2](https://github.com/pydantic/httpx2), pytest, Ruff, uv, Docker Compose and GitHub Actions.
+**Stack:** Python 3.12+, FastAPI, Pydantic, PostgreSQL, SQLAlchemy 2, Alembic,
+[HTTPX2](https://github.com/pydantic/httpx2), pytest, mypy, Ruff, uv, Docker, GitHub Actions,
+and Render and Neon to run it.
 
 **How it was built:** one milestone at a time, with GitHub Copilot as a pair programmer, which is
 why every commit names it as co-author. Why each decision was made, and the experiment that led
@@ -20,50 +21,27 @@ can be rerun with the scripts in [Verifying the claims](#verifying-the-claims).
 
 ## Highlights
 
-- **`202` means stored.** The API commits the event before it answers. If the database is
-  unreachable, it answers `503` with `Retry-After`, never `202`. A `503` is not proof that
-  nothing was stored, because the connection can fail just after the commit, so producers retry
-  with the same `Idempotency-Key`.
-- **At-least-once delivery within a retry window.** Failed attempts are retried, and every
-  attempt carries the same `webhook-id`, in the [Standard Webhooks](https://www.standardwebhooks.com)
-  format, so receivers can drop duplicates.
-- **Crash recovery with fencing.** A worker's claim on a delivery expires if the worker dies, and
-  another worker takes over. A claim token stops the old worker, if it was only frozen, from
-  overwriting the result once another worker has taken over.
-- **Safe producer retries.** An `Idempotency-Key` header turns a repeated request into a replay of
-  the original. The same key with different content gets `409`.
-- **Bounded, polite retries.** Exponential backoff with ±20% jitter, a hard cap and an attempt
-  limit, retrying for about a day by default, with every attempt recorded.
-- **Receiver answers are untrusted input.** The worker decides by the status code alone and never
-  reads the response body, so no answer can exhaust its memory, hold it up or crash it.
-- **Any number of workers.** `FOR UPDATE SKIP LOCKED` lets workers share the queue without
-  waiting for each other. Race tests use real PostgreSQL locks and do not depend on timing.
-- **Authenticated, isolated producers.** Each producer app has its own revocable API keys, stored
-  only as SHA-256 hashes. A producer sees only its own deliveries and idempotency keys; another
-  producer's delivery is a `404`, exactly like one that does not exist.
-- **Signed webhooks.** Every attempt is signed as Standard Webhooks specifies, over the
-  `webhook-id`, the timestamp and the exact body, so receivers can refuse forged, changed and
-  replayed webhooks. Signing with two secrets at once makes rotation free of downtime. The
-  signatures match the specification's reference example and verify with its official Python and
-  JavaScript libraries.
-- **Bounded input, quiet secrets.** Bodies over `MAX_EVENT_BYTES` get `413` before they are read
-  into memory, and an invalid setting stops the processes at startup without printing secrets.
-- **Every wait has a limit.** Connections, pooled connections, statements, lock waits and idle
-  transactions are all bounded, and TCP keepalives catch a dead network in about 25 seconds
-  instead of hours. A stuck lock gives a `503` in two seconds instead of a pile-up, and migrations
-  give up on a lock rather than queue every query behind them. Tests run into each limit on
-  purpose, and probes against a stopped, paused and disconnected database measured the rest.
-- **Liveness apart from readiness.** `/health` never touches the database, so an outage does not
-  get the API restarted for nothing, while `/ready` checks the database and its schema revision.
-  A worker waits for a database that is down, and refuses to start against one whose migrations
-  have not run.
-- **Observable, and repairable.** Structured JSON logs follow each event from the producer's
-  request ID to every attempt, without ever logging a body or a key. Prometheus metrics, on
-  ports producers cannot reach, include how long the oldest due delivery has waited, read from
-  the database so that it shows even when every worker is down, and the manual has alert rules
-  tested against a real Prometheus.
-  Operators replay failed deliveries with their original `webhook-id` and a fresh set of
-  attempts, at a rate a recovering receiver can take, and purge old ones in small batches.
+- **`202` means stored.** The API commits the event before it answers, and answers `503` with
+  `Retry-After` when it cannot. Producers retry with the same `Idempotency-Key`, which is safe
+  either way.
+- **At least once, for about a day.** Retries back off with jitter and a cap, every attempt is
+  recorded, and every attempt carries the same `webhook-id`, in the
+  [Standard Webhooks](https://www.standardwebhooks.com) format, so receivers drop duplicates.
+- **Crash recovery with fencing.** A dead worker's claim expires and another worker takes over; a
+  claim token keeps a worker that was only frozen from overwriting the result.
+- **Any number of workers.** `FOR UPDATE SKIP LOCKED` shares the queue without waiting. Race tests
+  use real PostgreSQL locks, not timing.
+- **Authenticated, isolated and signed.** Producers have revocable API keys, stored as hashes, and
+  see only their own deliveries. Every webhook is signed, with secret rotation, and verifies with
+  the specification's official Python and JavaScript libraries.
+- **Every wait has a limit.** Connections, statements, lock waits, idle transactions, threads and
+  dead networks are all bounded, and every new connection is checked for the limits, so a
+  connection pooler that would drop them is refused.
+- **Observable and repairable.** JSON logs follow each event by request and delivery ID; Prometheus
+  metrics and tested alert rules show what is late; failed deliveries are replayed at a rate a
+  recovering receiver can take.
+- **Deployed for free.** One Docker image on Render, the database on Neon, migrations run by CI
+  before every deploy, and a smoke test that follows an event all the way to the receiver.
 
 ## How it works
 
@@ -105,10 +83,14 @@ API_KEY=$(uv run webhook-admin create-producer carrental)   # printed once, so k
 Start each process in its own terminal:
 
 ```bash
-uv run python dev/receiver.py   # a test receiver on :9000
+uv run webhook-receiver         # a test receiver on :9000
 uv run webhook-api --reload     # the API on :8000, its metrics on :8001
 uv run webhook-worker           # a worker, its metrics on :8002; start more to share the work
 ```
+
+Or run them all in containers, built from the `Dockerfile`, with
+`docker compose --profile app up -d --build`, and add `--profile observability` for Prometheus
+with the alert rules.
 
 Submit an event:
 
@@ -129,17 +111,16 @@ location: /deliveries/73731487-6839-4966-b9b2-9b2a1a83054c
 
 Then follow it with `curl -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8000/deliveries/<delivery_id>`,
 which shows its status and every attempt. The test receiver logs each webhook after checking its
-signature. `curl http://127.0.0.1:8000/ready` tells whether the API can serve requests,
-`curl -s http://127.0.0.1:8001/metrics | grep webhooks_queue` shows the queue, and interactive
-API docs are at http://127.0.0.1:8000/docs. Set `LOG_FORMAT=json` for JSON logs.
+signature, `curl http://127.0.0.1:8000/ready` tells whether the API can serve requests, and
+interactive API docs are at http://127.0.0.1:8000/docs.
 
 ### See the guarantees in action
 
 `uv run python dev/demo.py` starts its own receiver, API and worker against a separate
 `webhooks_demo` database and plays seven scenes in about 35 seconds: a repeated request, a
-receiver that is down, an answer that comes too late, a worker killed in the middle of a
-delivery, two producers and an attacker testing the trust checks, a frozen transaction meeting the
-limits, and a backlog and a replay seen through the metrics. Four of them, shortened:
+receiver that is down, an answer that comes too late, a worker killed in the middle of a delivery,
+two producers and an attacker testing the trust checks, a frozen transaction meeting the limits,
+and a backlog and a replay seen through the metrics. Two of them, shortened:
 
 ```text
 Scene 4: a worker dies in the middle of a delivery
@@ -152,31 +133,6 @@ Scene 4: a worker dies in the middle of a delivery
   GET /deliveries/380f255b: delivered
     attempt 1  + 0.0 s  retryable_failure  claim_expired
     attempt 2  + 6.1 s  delivered          HTTP 200
-
-Scene 5: who may submit, who may read, and who sent a webhook
-  POST without an API key                     -> 401
-  carrental:  POST, Idempotency-Key event-5   -> 202, 3ca4de51
-  friendster: POST, Idempotency-Key event-5   -> 202, b1b5856e, not a replay
-  friendster: GET carrental's 3ca4de51        -> 404, as for an ID that does not exist
-  carrental:  POST a 100 KB event             -> 413
-  ...
-    22:51:51  receiver  3ca4de51 processed (DUPLICATE) type=booking.confirmed producer=carrental
-  Attacker sends it again, unchanged          -> 200
-    22:51:51  receiver  3ca4de51 -> 401 (signature check failed: no signature matches)
-  Attacker changes booking_id in the body     -> 401
-  Attacker gives it a new timestamp           -> 401
-  Attacker signs it with a guessed secret     -> 401
-
-Scene 6: every wait has a limit
-  POST, Idempotency-Key event-6               -> 503 after 1.0 s
-  GET /ready                                  -> 200 ready
-  ...
-    terminating connection due to idle-in-transaction timeout
-  POST, Idempotency-Key event-6 again         -> 202, 1d0e3fbf, not a replay
-  ...
-  Second API, GET /health       -> 200 ok
-  Second API, GET /ready        -> 503 not ready: the database is unavailable or too busy
-    worker-3 exits with code 1: The worker cannot start: the database has no tables yet. Run `uv run alembic upgrade head`.
 
 Scene 7: watching the service, and repairing what failed
   Stopped the worker.
@@ -196,13 +152,22 @@ Scene 7: watching the service, and repairing what failed
     attempt 2  + 0.6 s  delivered          HTTP 200
 ```
 
+## Deployment
+
+The service runs on free plans: the API and a worker in one container on a Render web service,
+the database on Neon, and a test receiver on a second Render web service. `render.yaml` describes
+both services, and GitHub Actions migrates the database before Render deploys each commit. Free
+services sleep after 15 minutes without a request, so a retry waits for the next request to wake
+the service. [DEPLOYMENT.md](docs/DEPLOYMENT.md) is the runbook: the first deployment step by step,
+how changes are deployed, operations, rollback and troubleshooting.
+
 ## API
 
 Both `/deliveries` endpoints need the producer's API key, as `Authorization: Bearer <key>`.
 
 | Request | Answers |
 |---|---|
-| `POST /deliveries` | `202` stored (or replayed, with `Idempotent-Replayed: true`), `401` missing or invalid API key, `409` key reused for different content, `413` body larger than `MAX_EVENT_BYTES`, `422` invalid request, `503` storage unavailable or too busy, so whether it was stored is unknown: retry with the same key |
+| `POST /deliveries` | `202` stored (or replayed, with `Idempotent-Replayed: true`), `401` missing or invalid API key, `409` key reused for different content, `413` body larger than `MAX_EVENT_BYTES`, `422` invalid request, `503` storage unavailable or too busy, so whether it was stored is unknown: retry with the same key; or too many requests in progress, so it was not read |
 | `GET /deliveries/{id}` | `200` with the status and every attempt, `401` missing or invalid API key, `404` unknown ID or another producer's delivery, `422` malformed ID, `503` storage unavailable or too busy |
 | `GET /health` | Liveness: `200` while the API process is up. It does not use the database. |
 | `GET /ready` | Readiness: `200` when the database can be reached and its schema is recent enough, `503` with the reason otherwise |
@@ -273,31 +238,19 @@ why, in [Observability](ARCHITECTURE.md#observability).
 
 ## Configuration
 
-Set environment variables, or copy `.env.example` to `.env`.
+Set environment variables, or copy `.env.example` to `.env`. The ones to know first:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks` | Used by the API, the worker, migrations and `webhook-admin`. |
-| `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | How long opening a database connection may take. |
-| `DATABASE_POOL_TIMEOUT_SECONDS` | `2` | How long a request waits for a free pooled connection before `503`. |
-| `DATABASE_STATEMENT_TIMEOUT_SECONDS` | `5` | How long one statement may run, lock waits included. |
-| `DATABASE_LOCK_TIMEOUT_SECONDS` | `2` | How long a statement, or a migration, may wait for a lock. Shorter than the statement timeout. |
-| `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` | `10` | How long a transaction may sit idle before PostgreSQL ends it and releases its locks. |
-| `MAX_EVENT_BYTES` | `65536` | The largest request body the API reads. A larger one gets `413`. |
+| `DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks` | PostgreSQL, through a direct connection: every process refuses a pooler that cannot keep the database limits. |
 | `WEBHOOK_SECRETS` | none | Secrets to sign webhooks with, separated by spaces (two during a rotation). `uv run webhook-admin new-webhook-secret` makes one. The worker does not start without one. |
-| `RECEIVER_URL` | `http://127.0.0.1:9000/webhooks` | The only destination. Producers cannot choose a URL. Deliveries waiting for a retry go to the current value, so every worker needs the same one. |
-| `DELIVERY_TIMEOUT_SECONDS` | `5` | How long each network step of an attempt may take: connecting, sending, and waiting for the status code. It does not limit the attempt as a whole. |
-| `MAX_ATTEMPTS` | `33` | Attempts per delivery before it is marked `failed`: about a day of retries with the defaults. |
-| `RETRY_BASE_DELAY_SECONDS` | `10` | Wait after the first failed attempt. It doubles after each one. |
-| `RETRY_MAX_DELAY_SECONDS` | `3600` | Longest wait between attempts, jitter included. |
-| `CLAIM_TIMEOUT_SECONDS` | `60` | How long a claim lasts. Must be at least 3 × `DELIVERY_TIMEOUT_SECONDS`. |
-| `POLL_INTERVAL_SECONDS` | `1` | How often an idle worker looks for due deliveries. |
+| `RECEIVER_URL` | `http://127.0.0.1:9000/webhooks` | The only destination. Producers cannot choose a URL. |
+| `MAX_ATTEMPTS`, `RETRY_BASE_DELAY_SECONDS`, `RETRY_MAX_DELAY_SECONDS` | `33`, `10`, `3600` | Attempts per delivery, and waits doubling from 10 seconds to an hour: about a day of retries. |
 | `LOG_FORMAT` | `text` | `text` for people, or `json`: one object per line, with fields such as `delivery_id` and `request_id`. |
-| `LOG_LEVEL` | `INFO` | `DEBUG` adds health checks; `WARNING` keeps only problems. |
-| `METRICS_HOST` | `127.0.0.1` | The address the metrics ports listen on. They have no authentication, so keep it private. |
-| `API_METRICS_PORT`, `WORKER_METRICS_PORT` | `8001`, `8002` | Ports for `/metrics`, never the API's own; `0` turns them off. Workers on one machine each need their own. |
-| `IDEMPOTENCY_WINDOW_DAYS` | `7` | How long a producer may repeat a request and get the original delivery back: the longest a producer may retry. |
-| `RETENTION_DAYS` | `30` | How long `webhook-admin purge` keeps finished deliveries. At least `IDEMPOTENCY_WINDOW_DAYS`, because a purged delivery's `Idempotency-Key` is free again; the processes refuse to start otherwise. |
+| `METRICS_HOST`, `API_METRICS_PORT`, `WORKER_METRICS_PORT` | `127.0.0.1`, `8001`, `8002` | Where `/metrics` is served, never on the API's own port; `0` turns it off. |
+
+Every setting, with what it bounds and how to choose it, is in the
+[configuration reference](docs/USER_MANUAL.md#7-configuration-reference).
 
 ## Development
 
@@ -307,14 +260,14 @@ uv run pytest              # all tests; integration tests need PostgreSQL
 uv run pytest tests/unit   # only the tests that need no database
 uv run ruff check .        # lint
 uv run ruff format .       # format
+uv run mypy                # type check, strict
 uv run python dev/demo.py  # the seven scenes, with real processes
 ```
 
-Integration tests create a `webhooks_test` database on the same server, run the real
-migrations on it, and connect with the service's own database limits. Set `TEST_DATABASE_URL` to use another one. The tests delete all data in it, so
-they refuse a database whose name does not end in `_test`, or the one `DATABASE_URL` names.
-The sender's tests run a real HTTP server on a local port, to check timeouts, dropped connections
-and slow, huge or corrupt response bodies.
+Integration tests create a `webhooks_test` database on the same server, run the real migrations
+on it, and connect with the service's own database limits. Set `TEST_DATABASE_URL` to use another
+one. The tests delete all data in it, so they refuse a database whose name does not end in
+`_test`, or the one `DATABASE_URL` names.
 
 After changing `models.py`, generate and review a migration:
 
@@ -324,8 +277,11 @@ uv run alembic upgrade head
 uv run alembic check   # fails if models.py and the migrations disagree
 ```
 
-CI runs Ruff, the format check, the migrations, `alembic check` and all tests against a PostgreSQL
-service, then the alert-rule tests and the JavaScript interoperability check.
+CI runs Ruff, the format check, mypy, the migrations, `alembic check` and all tests against a
+PostgreSQL service; the alert-rule tests; the JavaScript interoperability check; a vulnerability
+audit of the runtime packages; and the image's end-to-end smoke test. On `main`, once all of them
+pass, it migrates the production database, and Render deploys. Actions and images are pinned, and
+Dependabot proposes updates.
 
 ### Verifying the claims
 
@@ -334,9 +290,11 @@ them on trust:
 
 | Claim | Script | In CI |
 |---|---|---|
-| Removing any of 79 safeguards makes a test fail | `dev/mutations.py`, about 5 minutes | A manual workflow, "Mutations" |
+| Removing any of 104 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
 | The official Standard Webhooks libraries, Python and JavaScript, accept the webhooks and refuse altered ones | `tests/unit/test_signing_interop.py`, `dev/interop/` | On every push |
 | The alert rules fire when they should, and only then | `deploy/prometheus/alerts_test.yml` | On every push |
+| The image delivers an event end to end, to a receiver that confirms it | `deploy/smoke_test.py`, against Compose or a deployment | On every push |
+| A connection pooler that refuses or drops the database limits stops every process, with the fix in the message | `dev/probes/pooler.py`, Docker, about 15 seconds | No |
 | A dead network is noticed in about 25 seconds, and a frozen database is not noticed at all | `dev/probes/dead_connections.py`, Docker, about 2 minutes | No |
 
 ```bash
@@ -344,6 +302,7 @@ uv run python dev/mutations.py                     # all; or name some: dev/muta
 npm ci --prefix dev/interop && uv run python dev/interop/cases.py | node dev/interop/verify.mjs
 docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
   prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
+uv run python dev/probes/pooler.py
 uv run python dev/probes/dead_connections.py
 ```
 
@@ -352,11 +311,13 @@ uv run python dev/probes/dead_connections.py
 ```text
 src/webhook_service/
   main.py                       API app: settings check, logging and metrics at startup, 503 when storage is down
-  server.py                     the webhook-api command: Uvicorn with the service's logging
+  server.py                     the webhook-api command: Uvicorn with the service's logging, on $PORT
+  api_and_worker.py             the webhook-api-and-worker command: the API and a worker in one container
+  receiver.py                   the webhook-receiver command: a test receiver that checks signatures
   logs.py                       text and JSON log formats, and the request ID in every line
   metrics.py                    the metrics server, on a port of its own
   config.py                     settings from the environment, never echoed in errors
-  db.py                         database engine with a limit on every wait, sessions
+  db.py                         database engine with a limit on every wait, checked on every connection
   schema.py                     the schema revision the code needs, and the check for it
   domain.py                     delivery states and attempt outcomes, shared by every layer
   models.py                     producers, api_keys, deliveries and delivery_attempts tables
@@ -365,6 +326,7 @@ src/webhook_service/
   services/producer_service.py  producers and API keys: create, hash, look up, revoke
   api/dependencies.py           the database session and the producer behind the API key
   api/body_limit.py             413 for bodies over MAX_EVENT_BYTES, before they are read
+  api/concurrency_limit.py      503 at once beyond MAX_CONCURRENT_REQUESTS requests in progress
   api/observe.py                a request ID, a log line and metrics for every request
   api/metrics.py                the API's metrics, and the queue read from the database
   api/deliveries.py             POST and GET /deliveries, scoped to the producer
@@ -376,15 +338,18 @@ src/webhook_service/
   retry.py                      growing, capped, randomized retry delays
   admin.py                      webhook-admin: producers, keys, secrets, replay and purge
 alembic/versions/               database migrations
-dev/receiver.py                 test receiver that checks signatures; ok / slow / error / reject
+Dockerfile, .dockerignore       the image: every command, no source tree, not root
+compose.yaml                    PostgreSQL; the app and observability profiles
+render.yaml                     the Render Blueprint: the service and the test receiver
+deploy/smoke_test.py            submits an event and follows it to the receiver
+deploy/prometheus/              Prometheus configuration, alert rules, and promtool tests for them
 dev/demo.py                     scripted demonstration with real processes
 dev/mutations.py                removes each safeguard in turn and checks that a test notices
 dev/interop/                    checks the webhooks with the official JavaScript library
-dev/probes/                     what a dead network and a frozen database do to a query
-deploy/prometheus/              alert rules, and promtool unit tests for them
-tests/unit/                     tests that need no database, including real-HTTP sender tests
+dev/probes/                     a dead network, a frozen database, and connection poolers
+tests/unit/                     tests that need no database, including real-HTTP and real-process tests
 tests/integration/              tests against real PostgreSQL, including race tests
-docs/                           user manual and build history
+docs/                           user manual, deployment runbook and build history
 ```
 
 ## Documentation
@@ -392,12 +357,14 @@ docs/                           user manual and build history
 | Document | What it covers |
 |---|---|
 | [User manual](docs/USER_MANUAL.md) | Running the service, submitting and tracking events, receiving webhooks, how a delivery flows step by step, configuration, logs, metrics and alerts, replaying, retention and troubleshooting. |
-| [Architecture](ARCHITECTURE.md) | Components, data model, state machine, sequence diagrams, locking, retry policy, bounded waits, observability, replay and retention, security model, failure modes and design decisions. |
+| [Deployment](docs/DEPLOYMENT.md) | Running it on Render and Neon for free: the first deployment, how changes are deployed, operations, rollback and troubleshooting. |
+| [Architecture](ARCHITECTURE.md) | Components, data model, state machine, sequence diagrams, locking, retry policy, bounded waits, observability, replay and retention, deployment, security model, failure modes and design decisions. |
 | [How it was built](docs/MILESTONES.md) | The milestones, the experiments that motivated each one, and what they taught. |
 
 ## Status
 
-Milestones 1 to 5.3.1 are done, and each is tagged (`milestone-1` to `milestone-5.3.1`).
+Milestones 1 to 5.4 are done, and each is tagged (`milestone-1` to `milestone-5.4`). Milestone 5
+is complete, and the features are frozen.
 
 - [x] **1. Send it now.** Direct delivery during the request, to learn what can go wrong.
 - [x] **2. Store before acknowledging.** `202` only after commit, `503` otherwise.
@@ -408,24 +375,22 @@ Milestones 1 to 5.3.1 are done, and each is tagged (`milestone-1` to `milestone-
   reads only the status code, a worker no answer can crash, a hard retry cap, a guarded test
   database, more race tests, and the demo.
 - [x] **5.1. Trust.** Producers with hashed, revocable API keys; deliveries and idempotency keys
-  scoped per producer; an event size limit; Standard Webhooks signatures with secret rotation;
-  signature checks in the test receiver; settings that never print secrets.
-- [x] **5.2. Bounded waits.** A limit on every database wait, including migrations' lock waits; a
-  session that closes before the response is sent; TCP keepalives; `/ready` next to `/health`;
-  and a worker that waits for the database and checks its schema at startup.
-- [x] **5.3. Observability and operations.** Structured logs with request and delivery IDs;
-  Prometheus metrics on separate ports, with the queue's age read from the database; tested alert
-  rules; replaying failed deliveries with a fresh set of attempts; and purging old ones in
-  batches.
-- [x] **5.3.1. Review fixes.** After a second external review: retries for about a day by
-  default, with the outage behavior decided and documented; replays at a rate, in the order
-  accepted; an idempotency window that retention may not undercut; and scripts that rerun the
-  mutation, signature, alert-rule and dead-connection checks.
-- [ ] **5.4. Deployment.** On Render's and Neon's free plans: a container image, migrations run by
-  CI before each deploy, a shutdown grace period, a limit on concurrent requests and a runbook.
+  scoped per producer; an event size limit; signed webhooks with secret rotation.
+- [x] **5.2. Bounded waits.** A limit on every database wait, migrations that give up on a lock,
+  TCP keepalives, `/ready` next to `/health`, and a worker that checks the schema at startup.
+- [x] **5.3. Observability and operations.** Structured logs, Prometheus metrics with the queue's
+  age read from the database, tested alert rules, replays and purges.
+- [x] **5.3.1. Review fixes.** After a second external review: about a day of retries, replays at
+  a rate, an idempotency window, and scripts that rerun every check.
+- [x] **5.4. Deployment.** A Docker image and a Render Blueprint on free plans, migrations by CI
+  before each deploy, a check that every connection has the database limits, a limit on requests
+  in progress, a public-safe test receiver, a smoke test, and type checking, a dependency audit
+  and pinned actions in CI.
+- [ ] **6. Producers.** CarRental publishes its booking events through a transactional outbox,
+  then Friendster.
 
-Known limitations: one receiver with one set of secrets, no rate limits, API keys that never expire,
-idempotency keys remembered only for a window, no pause for a receiver that is down, no hard
-deadline for a whole attempt, no limit yet on a query already sent to a frozen database, metrics
-without authentication, and no ordering guarantee. Destinations chosen by producers and a dashboard
-are not planned.
+Known limitations: one receiver with one set of secrets, no rate limits per producer, API keys that
+never expire, idempotency keys remembered only for a window, no pause for a receiver that is down,
+no hard deadline for a whole attempt, no limit on a query already sent to a frozen database, metrics
+without authentication, no ordering guarantee, and, on the free plans, a service that sleeps.
+Destinations chosen by producers and a dashboard are not planned.

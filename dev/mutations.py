@@ -10,11 +10,12 @@ catch it, and puts the file back. It counts as caught only if those tests fail. 
 whose code is no longer found, or whose tests cannot run, is reported as a problem, and so is
 one that no test catches. The tests need PostgreSQL, as usual.
 
-These are the checks first done by hand in milestones 4.1 to 5.3, kept here so that anyone
-can run them again.
+These are the checks of milestones 4.1 to 5.4, the early ones first done by hand, kept here so
+that anyone can run them again.
 """
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -32,6 +33,12 @@ SIGNING = "src/webhook_service/signing.py"
 CONFIG = "src/webhook_service/config.py"
 DB = "src/webhook_service/db.py"
 ADMIN = "src/webhook_service/admin.py"
+HEALTH = "src/webhook_service/api/health.py"
+CONCURRENCY = "src/webhook_service/api/concurrency_limit.py"
+SERVER = "src/webhook_service/server.py"
+API_AND_WORKER = "src/webhook_service/api_and_worker.py"
+RECEIVER = "src/webhook_service/receiver.py"
+MIGRATIONS = "alembic/env.py"
 
 WORKER_TESTS = "tests/integration/test_worker.py"
 API_TESTS = "tests/integration/test_deliveries_api.py"
@@ -42,6 +49,11 @@ LIMIT_TESTS = "tests/integration/test_bounded_waits.py"
 SIGNING_TESTS = "tests/unit/test_signing.py tests/unit/test_signing_interop.py"
 SENDER_TESTS = "tests/unit/test_sender.py"
 STORAGE_TESTS = "tests/unit/test_storage_unavailable.py"
+SETTINGS_TESTS = "tests/unit/test_settings.py"
+SERVER_TESTS = "tests/unit/test_server.py"
+SUPERVISOR_TESTS = "tests/unit/test_api_and_worker.py"
+RECEIVER_TESTS = "tests/unit/test_receiver.py"
+CONCURRENCY_TESTS = "tests/unit/test_concurrency_limit.py"
 
 
 @dataclass(frozen=True)
@@ -314,7 +326,7 @@ MUTATIONS = [
         "5.2",
         "no statement timeout",
         DB,
-        '        "statement_timeout": settings.database_statement_timeout_seconds,\n',
+        '        "statement_timeout": milliseconds(settings.database_statement_timeout_seconds),\n',
         "",
         LIMIT_TESTS,
     ),
@@ -322,7 +334,7 @@ MUTATIONS = [
         "5.2",
         "no lock timeout",
         DB,
-        '        "lock_timeout": settings.database_lock_timeout_seconds,\n',
+        '        "lock_timeout": milliseconds(settings.database_lock_timeout_seconds),\n',
         "",
         f"{LIMIT_TESTS} {API_TESTS}",
     ),
@@ -330,7 +342,9 @@ MUTATIONS = [
         "5.2",
         "no idle-in-transaction timeout",
         DB,
-        '        "idle_in_transaction_session_timeout": idle,\n',
+        '        "idle_in_transaction_session_timeout": milliseconds(\n'
+        "            settings.database_idle_in_transaction_timeout_seconds\n"
+        "        ),\n",
         "",
         LIMIT_TESTS,
     ),
@@ -346,8 +360,8 @@ MUTATIONS = [
         "5.2",
         "an unreachable database taken for a bug",
         DB,
-        "if isinstance(error, OperationalError | PoolTimeoutError):",
-        "if isinstance(error, PoolTimeoutError):",
+        "if isinstance(error, OperationalError | PoolTimeoutError | DatabaseLimitsMissing):",
+        "if isinstance(error, PoolTimeoutError | DatabaseLimitsMissing):",
         f"{LIMIT_TESTS} {STORAGE_TESTS}",
     ),
     mutation(
@@ -428,9 +442,9 @@ MUTATIONS = [
     mutation(
         "5.2",
         "migrations wait for locks without a limit",
-        "alembic/env.py",
-        'connect_args={"options": f"-c lock_timeout={milliseconds(lock_timeout_seconds)}"},',
-        "connect_args={},",
+        MIGRATIONS,
+        '{"lock_timeout": milliseconds(lock_timeout_seconds)},',
+        "{},",
         LIMIT_TESTS,
     ),
     mutation(
@@ -491,7 +505,7 @@ MUTATIONS = [
         "5.3",
         "a replay ignores the failure time",
         SERVICE,
-        "        chosen = chosen.where(Delivery.updated_at >= failed_since)\n",
+        "        candidates = candidates.where(Delivery.updated_at >= failed_since)\n",
         "        pass\n",
         OPERATIONS_TESTS,
     ),
@@ -499,7 +513,7 @@ MUTATIONS = [
         "5.3",
         "a replay ignores the producer",
         SERVICE,
-        "        chosen = chosen.where(Delivery.producer_id == producer_id)\n",
+        "        candidates = candidates.where(Delivery.producer_id == producer_id)\n",
         "        pass\n",
         OPERATIONS_TESTS,
     ),
@@ -524,7 +538,7 @@ MUTATIONS = [
         "5.3",
         "the purge stops after one batch",
         SERVICE,
-        "        if count.rowcount < batch_size:\n            return deleted",
+        "        if result.rowcount < batch_size:\n            return deleted",
         "        return deleted",
         OPERATIONS_TESTS,
     ),
@@ -573,9 +587,11 @@ MUTATIONS = [
         "5.3",
         "requests refused by the body limit not observed",
         MAIN,
-        "app.add_middleware(BodySizeLimit)\n# Added last, so it runs first: it also sees requests"
-        " that the body limit refuses.\napp.add_middleware(ObserveRequests)\n",
-        "app.add_middleware(ObserveRequests)\napp.add_middleware(BodySizeLimit)\n",
+        "app.add_middleware(BodySizeLimit)\napp.add_middleware(ConcurrencyLimit)\n"
+        "# Added last, so it runs first: it also sees requests that the limits refuse.\n"
+        "app.add_middleware(ObserveRequests)\n",
+        "app.add_middleware(ObserveRequests)\napp.add_middleware(BodySizeLimit)\n"
+        "app.add_middleware(ConcurrencyLimit)\n",
         OBSERVABILITY_TESTS,
     ),
     mutation(
@@ -719,6 +735,218 @@ MUTATIONS = [
         "        if False:",
         "tests/unit/test_settings.py",
     ),
+    # Milestone 5.4: deployment.
+    mutation(
+        "5.4",
+        "a connection without the limits is used anyway",
+        DB,
+        "    if wrong:\n        raise DatabaseLimitsMissing(",
+        "    if False:\n        raise DatabaseLimitsMissing(",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "a pooler that refuses the limits looks like an outage",
+        DB,
+        "            if refusal is None:\n                raise\n",
+        "            raise\n",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the check leaves a new connection in a transaction",
+        DB,
+        "    dbapi_connection.rollback()\n",
+        "",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "a connection refused for lacking the limits is taken for a bug",
+        DB,
+        "OperationalError | PoolTimeoutError | DatabaseLimitsMissing):",
+        "OperationalError | PoolTimeoutError):",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the API answers 500 when a connection lacks the limits",
+        MAIN,
+        "@app.exception_handler(DatabaseLimitsMissing)\n",
+        "",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "readiness hides why the database is refused",
+        HEALTH,
+        "    except DatabaseLimitsMissing as error:\n        problem = str(error)\n",
+        "",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the worker waits for a pooler as for an outage",
+        WORKER,
+        "        except DatabaseLimitsMissing as error:\n"
+        '            sys.exit(f"The worker cannot start: {error}")\n',
+        "",
+        LIMIT_TESTS,
+    ),
+    Mutation(
+        "5.4",
+        "migrations do not check that their lock timeout applies",
+        MIGRATIONS,
+        (
+            ("from sqlalchemy import pool\n", "from sqlalchemy import create_engine, pool\n"),
+            (
+                "    engine = create_limited_engine(\n"
+                "        database_url,\n"
+                '        {"lock_timeout": milliseconds(lock_timeout_seconds)},\n',
+                "    engine = create_engine(\n"
+                "        database_url,\n"
+                '        connect_args={"options": f"-c lock_timeout='
+                '{milliseconds(lock_timeout_seconds)}"},\n',
+            ),
+        ),
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "webhook-admin shows a traceback for a pooled DATABASE_URL",
+        ADMIN,
+        "except (producer_service.ProducerError, DatabaseLimitsMissing) as error:",
+        "except producer_service.ProducerError as error:",
+        LIMIT_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "a postgresql:// URL is left to psycopg2",
+        CONFIG,
+        'scheme in ("postgres", "postgresql")',
+        'scheme in ("postgres",)',
+        SETTINGS_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the API ignores $PORT",
+        SERVER,
+        'default=os.environ.get("PORT", "8000"),',
+        'default="8000",',
+        SERVER_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "beside a worker, the API ignores $PORT",
+        API_AND_WORKER,
+        'default=os.environ.get("PORT", "8000"),',
+        'default="8000",',
+        SERVER_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the processes are not stopped: not when asked, nor when one exits",
+        API_AND_WORKER,
+        "            if child.poll() is None:\n                child.terminate()\n",
+        "            pass\n",
+        SUPERVISOR_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "Ctrl+C is passed on as Ctrl+C",
+        API_AND_WORKER,
+        "                child.terminate()\n",
+        "                child.send_signal(signal.SIGINT)\n",
+        SUPERVISOR_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "Ctrl+C in a terminal reaches the processes twice",
+        API_AND_WORKER,
+        "subprocess.Popen(command, process_group=0)",
+        "subprocess.Popen(command)",
+        SUPERVISOR_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "a process that exits by itself with 0 is taken for success",
+        API_AND_WORKER,
+        "        return statuses[exited] or 1\n",
+        "        return statuses[exited]\n",
+        SUPERVISOR_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "Uvicorn's clean stop is taken for a failure",
+        API_AND_WORKER,
+        "    stopped_cleanly = (0, exit_status(-signal.SIGTERM))\n",
+        "    stopped_cleanly = (0,)\n",
+        SUPERVISOR_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "no limit on requests in progress",
+        CONCURRENCY,
+        "        if self.in_progress >= get_settings().max_concurrent_requests:\n",
+        "        if False:\n",
+        CONCURRENCY_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "a finished request keeps its place",
+        CONCURRENCY,
+        "            self.in_progress -= 1\n",
+        "            pass\n",
+        CONCURRENCY_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "health checks are refused when the API is full",
+        CONCURRENCY,
+        'if scope["type"] != "http" or scope["path"] in EXEMPT:',
+        'if scope["type"] != "http":',
+        CONCURRENCY_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the API has no limit on requests in progress",
+        MAIN,
+        "app.add_middleware(ConcurrencyLimit)\n",
+        "",
+        API_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the receiver's token is not checked",
+        RECEIVER,
+        "    if token is None:\n        return\n    given",
+        "    if True:\n        return\n    given",
+        RECEIVER_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the receiver takes every address for this machine",
+        RECEIVER,
+        "        return ipaddress.ip_address(host).is_loopback\n",
+        "        return True\n",
+        RECEIVER_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the receiver listens publicly without secrets and a token",
+        RECEIVER,
+        "    if problem := unsafe_to_listen(args.host, signing_keys, token):\n",
+        "    if problem := None:\n",
+        RECEIVER_TESTS,
+    ),
+    mutation(
+        "5.4",
+        "the receiver keeps every webhook",
+        RECEIVER,
+        "        del received[next(iter(received))]\n",
+        "        pass\n",
+        RECEIVER_TESTS,
+    ),
 ]
 
 
@@ -735,7 +963,13 @@ def check(chosen: list[Mutation]) -> list[str]:
 
 def pytest(tests: str) -> subprocess.CompletedProcess[str]:
     command = [sys.executable, "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider", *tests.split()]
-    return subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=600)
+    # No bytecode is saved from a mutated file. Python trusts a saved .pyc while the source has
+    # the same size and modification time, counted in whole seconds. A mutation of the same
+    # size, caught and undone within one second, would otherwise live on in every later run.
+    environment = os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run(
+        command, cwd=ROOT, env=environment, capture_output=True, text=True, timeout=600
+    )
 
 
 def first_failure(result: subprocess.CompletedProcess[str]) -> str:

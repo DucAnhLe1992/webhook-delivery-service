@@ -1,6 +1,6 @@
 [project]
 name = "webhook-delivery-service"
-version = "0.5.3.1"
+version = "0.5.4"
 description = "Accepts events from producer apps and delivers them as webhooks to a configured receiver."
 readme = "README.md"
 authors = [
@@ -22,6 +22,8 @@ dependencies = [
 webhook-worker = "webhook_service.worker.main:main"
 webhook-admin = "webhook_service.admin:main"
 webhook-api = "webhook_service.server:main"
+webhook-api-and-worker = "webhook_service.api_and_worker:main"
+webhook-receiver = "webhook_service.receiver:main"
 
 [build-system]
 requires = ["uv_build>=0.9.14,<0.10.0"]
@@ -38,12 +40,17 @@ src = ["src"]
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "FAST"]
 
+[tool.mypy]
+strict = true
+files = ["src", "deploy"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --import-mode=importlib"
 
 [dependency-groups]
 dev = [
+    "mypy>=2.4.1",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "standardwebhooks>=1.4.2",

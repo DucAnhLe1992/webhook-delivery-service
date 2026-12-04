@@ -1,0 +1,9 @@
+# Only what the image needs is sent to the build. Above all never .env, which holds secrets.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+!alembic
+!alembic.ini
+**/__pycache__

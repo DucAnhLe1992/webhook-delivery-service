@@ -1,0 +1,59 @@
+# Render Blueprint: the service on Render's free plan, and a test receiver to deliver to.
+# Step by step, with the Neon database and the GitHub settings it needs: docs/DEPLOYMENT.md.
+#
+# Free web services sleep after 15 minutes without requests, and take about a minute to wake up.
+# Background workers are not free, so the worker runs in the API's service, beside it
+# (webhook-api-and-worker): deliveries are sent while the service is awake. Fields marked
+# `sync: false` are asked for when the Blueprint is first applied, and never stored here.
+services:
+  - type: web
+    name: webhook-delivery
+    runtime: docker
+    plan: free
+    # Next to the Neon database, in AWS eu-central-1 (Frankfurt).
+    region: frankfurt
+    # The Dockerfile's command: the API on $PORT, and a worker.
+    dockerfilePath: ./Dockerfile
+    # Liveness only. Render restarts a service that fails it for a minute, which does not cure
+    # a database outage: /ready would be the wrong check here.
+    healthCheckPath: /health
+    # A commit is deployed once all its GitHub checks pass. The last of them migrates the
+    # database (.github/workflows/ci.yml), so new code never meets an old schema.
+    autoDeployTrigger: checksPass
+    # Time for the worker to finish the delivery in progress before Render kills the process.
+    maxShutdownDelaySeconds: 60
+    envVars:
+      # Neon's direct connection string, not the pooled one (no -pooler in the host name).
+      - key: DATABASE_URL
+        sync: false
+      # whsec_..., the same value as the receiver's (`uv run webhook-admin new-webhook-secret`).
+      - key: WEBHOOK_SECRETS
+        sync: false
+      # https://<the receiver's onrender.com host>/webhooks, known once the receiver exists.
+      - key: RECEIVER_URL
+        sync: false
+      - key: LOG_FORMAT
+        value: json
+      # Nothing could scrape a free service's other ports, so its metrics servers stay off.
+      - key: API_METRICS_PORT
+        value: "0"
+      - key: WORKER_METRICS_PORT
+        value: "0"
+
+  - type: web
+    name: webhook-receiver
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    dockerCommand: webhook-receiver --host 0.0.0.0
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      # The same value as the service's: the receiver accepts only webhooks signed with it.
+      - key: WEBHOOK_SECRETS
+        sync: false
+      # The password for /received and /mode. Render makes one; it is in the receiver's
+      # Environment tab.
+      - key: RECEIVER_TOKEN
+        generateValue: true

@@ -1,10 +1,15 @@
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping
 from functools import lru_cache
+from typing import Any
 
-from sqlalchemy import URL, Engine, create_engine
+import psycopg
+from sqlalchemy import URL, Engine, create_engine, event
+from sqlalchemy.engine.interfaces import DBAPIConnection, Dialect
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import ConnectionPoolEntry
 
 from webhook_service.config import Settings, get_settings
 
@@ -27,25 +32,101 @@ def milliseconds(seconds: float) -> int:
     return max(1, round(seconds * 1000))
 
 
+class DatabaseLimitsMissing(Exception):
+    """PostgreSQL does not apply the time limits that the service sets on its sessions.
+
+    Unlike an outage, waiting does not cure it: the configuration has to change.
+    """
+
+
+# A pooler in transaction mode runs each transaction on whichever server connection is free, so
+# it cannot keep settings for one client's session. It refuses them, or, when told to ignore
+# them, drops them without a word, and every wait on the database is unbounded again.
+POOLER_ADVICE = (
+    "DATABASE_URL may point to a connection pooler, such as PgBouncer or Neon's pooled "
+    "endpoint, which cannot keep them. Use a direct (unpooled) connection."
+)
+
+
+def session_limits(settings: Settings) -> dict[str, int]:
+    """The limits PostgreSQL applies to every session the service opens, in milliseconds."""
+    return {
+        "statement_timeout": milliseconds(settings.database_statement_timeout_seconds),
+        "lock_timeout": milliseconds(settings.database_lock_timeout_seconds),
+        "idle_in_transaction_session_timeout": milliseconds(
+            settings.database_idle_in_transaction_timeout_seconds
+        ),
+    }
+
+
+def create_limited_engine(url: str | URL, limits: Mapping[str, int], **kwargs: Any) -> Engine:
+    """An engine that sets the limits, in milliseconds, on every session it opens.
+
+    They are sent with each new connection, so they hold from its first statement. Each new
+    connection is then checked, and one without them is never used: see DatabaseLimitsMissing.
+    """
+    connect_args = kwargs.pop("connect_args", {}) | {
+        "options": " ".join(f"-c {name}={value}" for name, value in limits.items())
+    }
+    engine = create_engine(url, connect_args=connect_args, **kwargs)
+
+    @event.listens_for(engine, "do_connect")
+    def connect(
+        dialect: Dialect,
+        connection_record: ConnectionPoolEntry,
+        cargs: tuple[Any, ...],
+        cparams: dict[str, Any],
+    ) -> DBAPIConnection:
+        try:
+            return dialect.connect(*cargs, **cparams)
+        except psycopg.OperationalError as error:
+            refusal = re.search(r"unsupported startup parameter[^.\n]*", str(error))
+            if refusal is None:
+                raise
+            raise DatabaseLimitsMissing(
+                "the database refused the time limits the service sets on its sessions "
+                f"({refusal.group()}). {POOLER_ADVICE}"
+            ) from error
+
+    @event.listens_for(engine, "connect")
+    def check(dbapi_connection: DBAPIConnection, connection_record: ConnectionPoolEntry) -> None:
+        verify_limits(dbapi_connection, limits)
+
+    return engine
+
+
+def verify_limits(dbapi_connection: DBAPIConnection, limits: Mapping[str, int]) -> None:
+    """Raise DatabaseLimitsMissing unless the connection's session has the limits."""
+    cursor = dbapi_connection.cursor()
+    try:
+        cursor.execute("SELECT name, setting FROM pg_settings WHERE name = ANY(%s)", [list(limits)])
+        applied = {name: int(setting) for name, setting in cursor.fetchall()}
+    finally:
+        cursor.close()
+    # The query began a transaction. Ending it keeps the new connection from sitting idle in one.
+    dbapi_connection.rollback()
+    wrong = [
+        f"{name} is {applied.get(name)} ms, not {value} ms"
+        for name, value in limits.items()
+        if applied.get(name) != value
+    ]
+    if wrong:
+        raise DatabaseLimitsMissing(
+            "the database does not apply the time limits the service sets on its sessions "
+            f"({'; '.join(wrong)}). {POOLER_ADVICE}"
+        )
+
+
 def create_db_engine(url: str | URL, settings: Settings) -> Engine:
     """An engine whose every wait on the database is bounded, as the settings say."""
-    idle = settings.database_idle_in_transaction_timeout_seconds
-    server_limits = {
-        "statement_timeout": settings.database_statement_timeout_seconds,
-        "lock_timeout": settings.database_lock_timeout_seconds,
-        "idle_in_transaction_session_timeout": idle,
-    }
-    return create_engine(
+    return create_limited_engine(
         url,
+        session_limits(settings),
         # Test pooled connections before use, so the API recovers after a database restart.
         pool_pre_ping=True,
         pool_timeout=settings.database_pool_timeout_seconds,
         connect_args={
             "connect_timeout": settings.database_connect_timeout_seconds,
-            # PostgreSQL applies these to every session the engine opens.
-            "options": " ".join(
-                f"-c {name}={milliseconds(seconds)}" for name, seconds in server_limits.items()
-            ),
             **TCP_SETTINGS,
         },
     )
@@ -67,9 +148,10 @@ def storage_unavailable(error: BaseException) -> bool:
     """Whether a database error means the database could not serve the request in time.
 
     That is the case when it could not be reached, a limit ran out (a statement, a lock wait,
-    or a wait for a pooled connection), or it ended the session. Other errors are bugs.
+    or a wait for a pooled connection), it ended the session, or a new connection lacked the
+    limits (DatabaseLimitsMissing), so it was not used. Other errors are bugs.
     """
-    if isinstance(error, OperationalError | PoolTimeoutError):
+    if isinstance(error, OperationalError | PoolTimeoutError | DatabaseLimitsMissing):
         return True
     # For example, PostgreSQL ended a session that sat idle in a transaction for too long.
     return isinstance(error, DBAPIError) and error.connection_invalidated

@@ -1,3 +1,31 @@
+# PostgreSQL for local development, on 127.0.0.1:5433:
+#
+#   docker compose up -d
+#
+# The whole service in containers, built from the Dockerfile, with the test receiver. The API is
+# on 127.0.0.1:8000 and the receiver on 127.0.0.1:9000:
+#
+#   docker compose --profile app up -d --build
+#
+# The same, with Prometheus on 127.0.0.1:9090 evaluating the alert rules:
+#
+#   docker compose --profile app --profile observability up -d --build
+#
+# The app profile needs WEBHOOK_SECRETS, from the environment or from .env (Compose reads it too):
+# `uv run webhook-admin new-webhook-secret` makes one. Create a producer and its API key with
+# `docker compose run --rm api webhook-admin create-producer carrental`.
+
+x-app: &app
+  build: .
+  image: webhook-delivery-service:local
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgresql+psycopg://webhooks:webhooks@db:5432/webhooks
+    RECEIVER_URL: http://receiver:9000/webhooks
+    WEBHOOK_SECRETS: ${WEBHOOK_SECRETS:-}
+    # The metrics ports are published nowhere: only Prometheus, on this network, reaches them.
+    METRICS_HOST: 0.0.0.0
+
 services:
   db:
     image: postgres:18-alpine
@@ -14,6 +42,64 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
+
+  # Migrations run first, every time, before the API and the worker start.
+  migrate:
+    <<: *app
+    profiles: [app]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    profiles: [app]
+    command: ["webhook-api", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/ready')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *app
+    profiles: [app]
+    command: ["webhook-worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  receiver:
+    <<: *app
+    profiles: [app]
+    command: ["webhook-receiver", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      WEBHOOK_SECRETS: ${WEBHOOK_SECRETS:-}
+      # The password for /received and /mode. The port is published on 127.0.0.1 only.
+      RECEIVER_TOKEN: ${RECEIVER_TOKEN:-local}
+    ports:
+      - "127.0.0.1:9000:9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:9000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  prometheus:
+    profiles: [observability]
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+    ports:
+      - "127.0.0.1:9090:9090"
 
 volumes:
   pgdata:

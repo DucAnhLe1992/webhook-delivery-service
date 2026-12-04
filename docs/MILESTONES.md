@@ -1,11 +1,11 @@
 # How it was built
 
 The service was built in four milestones, tightened in a pass called 4.1 after an external review,
-then opened to several producers safely in 5.1, given a limit on every wait in 5.2, and made
-observable and repairable in 5.3, the first three parts of milestone 5. A second external review led
-to 5.3.1. Each milestone added a single guarantee, then ended with three experiments that broke the
-system on purpose. Each experiment's result explains why the next milestone was needed. This
-document records the steps, the questions and the answers.
+then prepared to run for real in milestone 5: opened to several producers safely in 5.1, given a
+limit on every wait in 5.2, made observable and repairable in 5.3, fixed after a second external
+review in 5.3.1, and deployed on free plans in 5.4. Each milestone added a single guarantee, then
+ended with three experiments that broke the system on purpose. Each experiment's result explains
+why the next milestone was needed. This document records the steps, the questions and the answers.
 
 For how the finished service works, see the [user manual](USER_MANUAL.md) and
 [ARCHITECTURE.md](../ARCHITECTURE.md).
@@ -21,6 +21,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [5.2. Bounded waits](#milestone-52-bounded-waits) | `milestone-5.2` | Limits on every database wait, migrations that give up on a lock, sessions that close before the response, TCP keepalives, `/ready` next to `/health`, a worker that waits for the database and checks its schema, 18 more tests | A stuck lock, a slow statement or a dead network gives a quick error that is retried, never a hang, and an outage makes the API unready rather than dead | A database that freezes while its network keeps answering still holds up queries already sent to it |
 | [5.3. Observability and operations](#milestone-53-observability-and-operations) | `milestone-5.3` | JSON logs with request and delivery IDs, Prometheus metrics on ports of their own with the queue read from the database, alert rules, `webhook-admin replay` and `purge`, 33 more tests | Operators see whether anything is late and why, can follow any event, and repair failures without hand-written SQL | Every layer that drops duplicates must remember longer than the layer before it may resend |
 | [5.3.1. Review fixes](#milestone-531-review-fixes) | `milestone-5.3.1` | About a day of retries by default, replays at a rate, an idempotency window that retention may not undercut, scripts that rerun the mutation, signature, alert-rule and dead-connection checks, 17 more tests | A receiver can be down for hours without a delivery failing, a replay cannot flood a receiver that has just recovered, and a reader can rerun every check the documents describe | A test that could never fail, and a pooler that would silently drop the database limits |
+| [5.4. Deployment](#milestone-54-deployment) | `milestone-5.4` | A Docker image, the API and a worker in one container, a Render Blueprint, migrations run by CI before each deploy, a check that every connection has the database limits, a limit on requests in progress, a public-safe test receiver, Compose profiles, a smoke test, typed and audited code, 22 more tests | The service runs on the internet for free with every earlier guarantee intact, and a configuration that would weaken one, such as a pooled connection string, stops it with the fix in the message | Free hosting sleeps, so a retry waits for the next request; and stale bytecode can outlive a mutation |
 
 ## Milestone 1: send it now
 
@@ -939,6 +940,176 @@ into scripts found a test that could never fail, which rereading had not. And a 
 decision: 21 minutes of retries was what the formula happened to give, not a choice. Now the
 window is chosen, written down, logged at startup, and its cost is measured.
 
+## Milestone 5.4: deployment
+
+**Goal.** Run the service on the internet, for free, without weakening any guarantee: the API, a
+worker and the test receiver on Render's free web services, the database on Neon's free plan, and
+migrations before every deploy. Also the CI hardening that the second review asked for.
+
+**Why.** Four facts, checked against the providers' documentation in December 2026, shaped the
+plan:
+
+- **Render's free plan has web services only.** They sleep after 15 minutes without a request,
+  and take about a minute to wake. Background workers, cron jobs and pre-deploy commands need a
+  paid plan. So the worker shares the API's container and sleeps with it, and migrations run in
+  CI, before Render deploys.
+- **Neon's free plan gives 100 compute-hours a month,** about 400 hours at its smallest size, and
+  suspends the database after 5 minutes without activity. Sleeping with the service keeps it
+  within the allowance.
+- **Neon's pooled connection string goes through PgBouncer,** which refuses the database limits or
+  drops them without a word (see [5.3.1](#milestone-531-review-fixes)). The service needs the
+  direct one, and must notice if it does not get it.
+- **Render's health check is liveness and readiness at once:** after 15 seconds of failures it
+  stops sending traffic, and after 60 it restarts the instance. So it uses `/health`, as 5.2
+  decided: a database outage must not restart the API.
+
+**What was built.**
+
+- A `Dockerfile`: uv installs the locked dependencies and the service into a virtual environment,
+  which is copied into a clean image with no source tree, running as a user without privileges.
+  Base images are pinned by digest. A `.dockerignore` lets in only what the image needs, so `.env`
+  never reaches a build.
+- `webhook-api-and-worker`, the image's command: the API and a worker as two child processes, each
+  the same as when started alone. It passes `SIGTERM` and Ctrl+C on to both, once, as `SIGTERM`,
+  and stops both when either stops, so that Render restarts the pair.
+- `render.yaml`, a Blueprint with two free web services in Frankfurt, next to the Neon database:
+  `webhook-delivery` and `webhook-receiver`. Render deploys a commit only once all its GitHub
+  checks pass, checks `/health`, and gives the processes 60 seconds to stop. Secrets are asked for
+  when the Blueprint is applied.
+- **Every new database connection checks that PostgreSQL applies the limits** the service sends
+  with it. A pooler that refuses them, or drops them, stops the worker at startup and the
+  migrations at once, makes `webhook-admin` explain instead of printing a traceback, and makes the
+  API answer `503`, with `/ready` giving the reason and the fix: use a direct connection.
+- `DATABASE_URL` as hosts give it, starting with `postgresql://` or `postgres://`.
+- The API listens on `$PORT`, waits up to 20 seconds for its requests when stopping, and handles
+  at most `MAX_CONCURRENT_REQUESTS` (40) at once: one more gets `503` at once, with
+  `Retry-After`. `/health` is not counted, and no longer needs a thread.
+- The test receiver moved into the package as `webhook-receiver`, to run on the internet: `/health`,
+  `$PORT`, a token (`RECEIVER_TOKEN`) for `/received` and `/mode`, a refusal to listen beyond this
+  machine without secrets and a token, and at most 1,000 webhooks kept.
+- `compose.yaml` profiles: `app` runs migrations, the API, a worker and the receiver from the
+  image; `observability` adds Prometheus with the alert rules.
+- `deploy/smoke_test.py`: submit an event, follow it until delivered, and ask the receiver whether
+  it arrived. CI runs it against Compose; it is also the check after a deploy.
+- CI: actions pinned by commit; `mypy --strict`; `pip-audit` on the packages the service runs
+  with; the image built and smoke-tested; `render.yaml` checked against Render's schema; the
+  Prometheus configuration checked; and the `migrate` job. Dependabot proposes updates for the
+  Python packages, actions, images and the JavaScript test library.
+- `dev/probes/pooler.py`: the service's processes against a real PgBouncer, refusing and dropping.
+- [`docs/DEPLOYMENT.md`](DEPLOYMENT.md): the first deployment step by step, how changes are
+  deployed, operations, rollback and troubleshooting.
+- 22 more tests, 170 in all, which also pass on PostgreSQL 17. 104 mutations, 25 of them new, all
+  caught.
+
+**Found while building.**
+
+| Finding | What changed |
+|---|---|
+| Neon's proxy passes `options` on to PostgreSQL on a direct connection, dropping only its own flags (`proxy/src/compute/mod.rs` in Neon's repository). On a pooled one, PgBouncer refuses them, and the proxy adds "Please use unpooled connection". | The direct connection string, and the check on every connection, which turns either pooler behavior into an error that names the fix. |
+| A sleeping free Render service held a `POST` from a program for 48 seconds, then the application answered it. A browser got a `503` loading page with `Retry-After: 5` at once. Measured on CarRental's free backend. | A webhook is never answered by a placeholder `200`, so "delivered" stays true. Producers must wait at least 90 seconds, or retry. |
+| After the mutation run of 5.3.1, the next local test run imported a mutated `REQUIRED_REVISION`. The mutation, `"0005"` to `"0004"`, had the same size, and was caught and undone within one second, so its `.pyc` matched the restored file's size and modification time, which Python counts in whole seconds. | The mutation runner turns off writing bytecode. The stale files were deleted. |
+| Uvicorn, once stopped cleanly by `SIGTERM`, raises the signal again, so its parent sees it killed by `SIGTERM`, exit status 143. | The supervisor counts that as a clean stop. |
+| The first supervisor passed the signal on twice: in the signal handler, and after its loop. A mutation that removed the first survived, because the second covered it. | The handler only records the request to stop; the loop does the rest. |
+| `mypy --strict` found 12 errors in 3 files. None failed at runtime: a `str` where an `ErrorCategory` was expected, which Pydantic converted; `rowcount` on a result type that does not declare it; a variable holding first a query, then a subquery. | Explicit conversions, a typed cast, separate variables. |
+| The check after connecting starts a transaction. Left open, the connection's first statements ran inside it, and switching it to autocommit failed. | The check ends its transaction. A test checks that a new connection is idle. |
+| Render may suspend a free service that starts "an uncommonly high volume of traffic" itself. | A poll a second while awake is not that, but it is why the worker does not poll faster. |
+
+**Decided against.**
+
+- **Uvicorn's `--limit-concurrency`.** It counts open connections, idle ones included, which a
+  proxy in front may keep open by the dozen, and its `503` has no `Retry-After`. The middleware
+  counts requests.
+- **The worker as a thread of the API process.** Only the main thread receives signals, so the
+  worker's clean stop and startup checks would need rewriting. Two processes keep both as they
+  are, and keep them the same as on a paid plan.
+- **Setting the limits with `SET` when the startup options are dropped.** Behind a transaction
+  pooler, the next transaction may run on another server connection, so the `SET` would apply to
+  one connection and leak to whichever client uses it next.
+- **Migrations when the container starts.** During a deploy two instances overlap and would race,
+  and a migration waiting for a lock would hold up the start. CI runs them once, before the deploy.
+- **Keeping the service awake with pings.** It would use about 720 of the workspace's 750 free
+  hours, and keep Neon awake past its allowance.
+- **`/ready` as Render's health check.** Render restarts an instance that fails it for a minute,
+  which does not cure a database outage.
+
+**Experiments.**
+
+1. **Point the service at a pooler.** Run `uv run python dev/probes/pooler.py`. It starts
+   PostgreSQL and PgBouncer in containers, and runs the worker, `webhook-admin`, the migrations
+   and the API through PgBouncer, first as it comes, then told to ignore the limits. Every process
+   refuses, for example: `The worker cannot start: the database does not apply the time limits
+   the service sets on its sessions (statement_timeout is 0 ms, not 5000 ms; ...). DATABASE_URL may
+   point to a connection pooler ... Use a direct (unpooled) connection.` *Why refuse to run,
+   rather than run without the limits, or set them after connecting?*
+
+   Because "every wait has a limit" is a guarantee, and a guarantee that can vanish without a
+   sign is not one. Through the pooler that drops them, the service would work perfectly until the
+   day a lock was held too long: then requests and workers would pile up, as before 5.2, and
+   nothing would say why. Setting them after connecting does not work behind a pooler in
+   transaction mode: each transaction may run on a different server connection, so a `SET`
+   changes one connection, which then passes the setting to another client. And a pooler that
+   refuses them looks like an outage: a worker waiting forever, and `/ready` saying "unavailable
+   or too busy". So the service checks what PostgreSQL actually applies, on every new connection,
+   and fails at startup, while someone is watching the deploy, with the fix in the message. On
+   Neon the fix costs nothing: the direct connection string, and Neon's own limit on connections
+   is far above what one API and one worker open.
+
+2. **Stop half of the pair.** Start `uv run webhook-api-and-worker`, find the worker's process
+   with `ps --ppid <its pid>`, and stop it with `kill <worker pid>`. The worker stops cleanly, and
+   then:
+
+   ```text
+   23:50:06 [worker] stopping after the current delivery
+   23:50:06 [worker] stopped
+   23:50:07 [api-and-worker] the worker exited with status 0, so the API is stopped too
+   23:50:07 [api] Shutting down
+   23:50:07 [api-and-worker] stopped
+   ```
+
+   It exits with status 1. Start it again and press Ctrl+C: both stop, with status 0. *Why stop the
+   API when the worker stops, even cleanly, instead of restarting the worker inside the
+   container?*
+
+   Because restarting is the platform's job, and it does it better: it counts restarts, shows
+   them, backs off, and gives up on a deploy that cannot start. A supervisor that restarted the
+   worker itself would hide all of that. A worker that can never start, say against an old schema,
+   would restart forever inside a container that looks healthy, while the API next to it went on
+   accepting events that nobody delivered: every `202` a promise nobody keeps. Stopping both turns
+   it into what it is, a service that is down, and Render restarts the pair or shows the failed
+   deploy. Status 0 counts as a failure too: nothing in the pair should stop unless asked, so a
+   clean exit means something stopped it from outside, and the pair is no longer whole.
+
+3. **Fill the API.** Start `MAX_CONCURRENT_REQUESTS=2 uv run webhook-api`, and in `psql` hold the
+   producer's row: `BEGIN; SELECT 1 FROM producers WHERE name = 'carrental' FOR UPDATE;`. Each
+   `POST /deliveries` now waits, because storing a delivery checks its producer. Send five at
+   once, each with its own key, and `GET /health` meanwhile:
+
+   ```text
+   GET /health -> 200 in 4 ms, while the API is full
+   POST 0: 503 at 2.09 s  Storage is unavailable or too busy, so it is not known whether the delivery was stored. Retry with the same Idempotency-Key.
+   POST 1: 503 at 2.15 s  Storage is unavailable or too busy, so it is not known whether the delivery was stored. Retry with the same Idempotency-Key.
+   POST 2: 503 at 0.22 s  Too many requests are in progress, and this one was not read. Retry later.
+   POST 3: 503 at 0.32 s  Too many requests are in progress, and this one was not read. Retry later.
+   POST 4: 503 at 0.42 s  Too many requests are in progress, and this one was not read. Retry later.
+   ```
+
+   *Why answer `503` at once, instead of letting requests wait for a thread?*
+
+   Because a wait without a limit is what 5.2 removed, and the line for a thread was the last one
+   left. Each request beyond the threads would wait in memory for as long as the overload lasted,
+   so answers would get slower for everyone, a producer would time out and retry, adding to the
+   line, and nothing would show it. A refusal is fast, honest and cheap: the producer retries
+   later with the same key, as after any `503`, and this time the service knows nothing was
+   stored, because it did not read the request, which the two answers above say differently. And
+   `/health` stays out of the count, on the event loop, because a host that cannot reach it
+   restarts the service, which would turn an overload into an outage.
+
+**Lesson.** Deploying is where the assumptions show. Each platform fact, a free plan without
+workers, a pooler between the service and its database, a proxy that holds requests while a
+service wakes, changed a guarantee unless the code checked for it. The service now checks what it
+depends on, the limits on each connection and the order of migrations and code, instead of
+trusting the configuration to be right.
+
 ## Three hops, three identifiers
 
 An event crosses three hops, and each one can repeat. Each hop has its own identifier that makes
@@ -968,38 +1139,13 @@ receiver forgets `webhook-id`s on its own schedule, so it must remember them as 
 may resend, replays included. A replay is the service resending on purpose, and it keeps the
 `webhook-id`, so the third hop's identifier still works.
 
-## The rest of milestone 5 (planned)
+## What comes next
 
-Milestone 5 prepares the service to run for real. Trust came first, in 5.1, bounded waits in 5.2,
-and observability and operations in 5.3, with the review fixes of 5.3.1. One part remains:
-
-**5.4, deployment, on free plans.** Render runs two web services: one with the API and a worker
-in the same container, and one with the demo receiver. Neon holds the database. Four facts,
-checked against the providers' documentation in December 2026, shape the plan:
-
-- **Render's free plan has web services only.** They sleep after 15 minutes without a request,
-  and take about a minute to wake. Background workers, cron jobs and pre-deploy commands need a
-  paid plan. So the worker shares the API's container and sleeps with it: anything due while it
-  sleeps is sent when the next request wakes it. Migrations run in CI, before Render deploys,
-  with Render set to deploy only after CI passes.
-- **Neon's free plan gives 100 compute-hours a month,** about 400 hours of its smallest size, and
-  suspends the database after 5 minutes without queries. A worker polling every second keeps it
-  awake. Sleeping with the API keeps it within the allowance; an always-on worker would need a
-  paid plan, about 20 dollars a month.
-- **Neon's pooled connection string goes through PgBouncer,** which refuses the database limits
-  or silently drops them (see [5.3.1](#milestone-531-review-fixes)). The service uses the direct
-  connection string, and checks at startup that the limits apply.
-- **Render's health check is liveness and readiness at once:** after 15 seconds of failures it
-  stops sending traffic, and after 60 it restarts the instance. It uses `/health`, so a database
-  outage does not restart the API, as 5.2 decided.
-
-Also: a Dockerfile; a Compose file with the database, migrations, API, worker, receiver and, in a
-profile, Prometheus with the alert rules; a shutdown grace period longer than an attempt; a limit
-on concurrent requests; a runbook; actions pinned by SHA, type checking and a dependency audit in
-CI; and a shorter README.
-
-After that, CarRental can publish its booking events through a transactional outbox, as described
-in the [user manual](USER_MANUAL.md#recommended-integration-the-transactional-outbox).
+Milestone 5 is complete: the service is trustworthy, bounded, observable, repairable, and
+deployed. Its features are frozen. Next, CarRental publishes its booking events through a
+transactional outbox, as described in the
+[user manual](USER_MANUAL.md#recommended-integration-the-transactional-outbox) and in
+[Connecting a producer](DEPLOYMENT.md#connecting-a-producer), and Friendster after it.
 
 ## Revisiting a milestone
 

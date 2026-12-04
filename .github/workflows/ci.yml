@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+# Actions are pinned by commit, so that a moved tag cannot change what runs. Dependabot
+# proposes updates (.github/dependabot.yml).
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -23,11 +26,12 @@ jobs:
           --health-timeout 5s
           --health-retries 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
+      - run: uv run mypy
       - name: Migrations apply and match the models
         run: |
           uv run alembic upgrade head
@@ -37,7 +41,7 @@ jobs:
   alert-rules:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The alert rules are valid and fire when their tests say
         run: |
           promtool() {
@@ -46,13 +50,81 @@ jobs:
           }
           promtool check rules /etc/prometheus/alerts.yml
           promtool test rules /etc/prometheus/alerts_test.yml
+          promtool check config /etc/prometheus/prometheus.yml
 
   signature-interop:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: The official JavaScript library accepts the webhooks, and refuses altered copies
         run: |
           npm ci --prefix dev/interop
           uv run --locked python dev/interop/cases.py | node dev/interop/verify.mjs
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: No package the service runs with has a known vulnerability
+        run: |
+          uv export --locked --no-dev --no-emit-project --format requirements-txt > requirements.txt
+          uvx pip-audit==2.10.1 --disable-pip --strict -r requirements.txt
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: The Render Blueprint is valid
+        run: >-
+          uvx check-jsonschema==0.40.0
+          --schemafile https://render.com/schema/render.yaml.json render.yaml
+      - name: The image builds, and the service in it delivers an event end to end
+        run: |
+          WEBHOOK_SECRETS="$(uv run --locked webhook-admin new-webhook-secret)"
+          export WEBHOOK_SECRETS
+          docker compose --profile app up --detach --build --quiet-pull
+          API_KEY="$(docker compose run --rm -T api webhook-admin create-producer smoke \
+            | grep -o 'wds_[A-Za-z0-9_-]*')"
+          export API_KEY RECEIVER_TOKEN=local
+          uv run --locked python deploy/smoke_test.py \
+            --api http://127.0.0.1:8000 --receiver http://127.0.0.1:9000 --wait 120
+      - name: Show the containers' logs
+        if: failure()
+        run: docker compose --profile app logs
+
+  migrate:
+    # Brings the production database's schema up to date before Render deploys the commit:
+    # render.yaml deploys a commit only once all of its checks pass, this one included. Old code
+    # keeps working with the new schema until then. Only for commits on main, after every other
+    # check passed, and one at a time.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, alert-rules, signature-interop, dependencies, image]
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-migrations
+      cancel-in-progress: false
+    env:
+      # A secret of the production environment: Neon's direct connection string.
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Migrate the production database
+        if: env.DATABASE_URL != ''
+        run: |
+          # Tried again in case the database was waking up, or a migration gave up on a lock.
+          for attempt in 1 2 3; do
+            if uv run --locked --no-dev alembic upgrade head; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed."
+            sleep 20
+          done
+          exit 1
+      - name: Nothing to migrate
+        if: env.DATABASE_URL == ''
+        run: echo "The production environment has no DATABASE_URL secret yet, so nothing was migrated."

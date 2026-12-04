@@ -18,6 +18,7 @@ the [user manual](docs/USER_MANUAL.md). To see how the design grew one guarantee
 - [Bounded waits](#bounded-waits)
 - [Observability](#observability)
 - [Operations: replay and retention](#operations-replay-and-retention)
+- [Deployment](#deployment)
 - [Security model](#security-model)
 - [Guarantees and failure modes](#guarantees-and-failure-modes)
 - [Design decisions](#design-decisions)
@@ -70,14 +71,16 @@ a port of its own; the API's include the queue, read from the database.
 | Component | Owns | Does not own |
 |---|---|---|
 | API: `main.py`, `api/deliveries.py`, `api/health.py` | Request validation, idempotent submission, reading deliveries, mapping errors to `409`, `422` and `503`, checking the settings at startup, liveness and readiness | Sending webhooks |
-| API guards: `api/dependencies.py`, `api/body_limit.py` | The producer behind the API key (`401` otherwise), and the body-size limit (`413`) | Deciding what a producer may see: the service layer filters by producer |
+| API guards: `api/dependencies.py`, `api/body_limit.py`, `api/concurrency_limit.py` | The producer behind the API key (`401` otherwise), the body-size limit (`413`), and the limit on requests in progress (`503` at once) | Deciding what a producer may see: the service layer filters by producer |
 | Service layer: `services/delivery_service.py` | Every delivery transaction: create, read, claim, record, replay and purge, each scoped to the producer where a producer is involved, and the snapshot of the queue for the metrics | HTTP on either side |
 | Producers: `services/producer_service.py` | Producers and API keys: create, hash, look up, revoke | Any delivery |
 | Admin command: `admin.py` | `webhook-admin`: producers, API keys, new webhook secrets, replaying failed deliveries and purging old ones | HTTP; it works on the database directly |
-| Database access: `db.py`, `schema.py` | The engine and the limits on every wait, sessions, telling an unavailable database from a bug, and the schema revision the code needs | Transactions, which the service layer owns |
+| Database access: `db.py`, `schema.py` | The engine and the limits on every wait, the check that each new connection has them, sessions, telling an unavailable database from a bug, and the schema revision the code needs | Transactions, which the service layer owns |
 | Worker: `worker/main.py` | The loop (claim, send, record, wait), its log lines and metrics, clean stop on `SIGINT`/`SIGTERM`, waiting for the database and checking its schema at startup, carrying on through database outages, logged once a minute, and unexpected errors | Deciding what an attempt means: `sender.py` classifies it, `retry.py` sets the delay, and the service layer applies the attempt limit |
 | Observability: `logs.py`, `metrics.py`, `api/observe.py`, `api/metrics.py`, `worker/metrics.py` | The text and JSON log formats and the request ID; the metrics servers; the middleware that gives each request an ID, a log line and metrics; the API's metrics, with the queue read from the database; the worker's metrics | Deciding what happened: they record what the API, the worker and the service layer report |
-| Server: `server.py` | `webhook-api`: Uvicorn, with the service's logging from the first line | The app itself, in `main.py` |
+| Server: `server.py` | `webhook-api`: Uvicorn, with the service's logging from the first line, on `$PORT`, with a bounded shutdown | The app itself, in `main.py` |
+| Supervisor: `api_and_worker.py` | `webhook-api-and-worker`: the API and a worker as two child processes in one container, signals passed on, both stopped when either stops | Restarting anything, which the platform does |
+| Test receiver: `receiver.py` | `webhook-receiver`: checking signatures, answering as its mode says, keeping what arrived, behind a token on a public address | Anything a real receiver does with an event |
 | Sender: `sender.py` | One signed HTTP attempt, classified by the status code alone; the response body is never read | Database state |
 | Signing: `signing.py` | Standard Webhooks signatures: secrets, signing, and the verification receivers do | Where the secrets come from: `WEBHOOK_SECRETS` |
 | Retry policy: `retry.py` | The delay before the next attempt, and the length of the whole retry window | Whether to retry at all, which depends on the outcome and the attempt limit |
@@ -131,9 +134,9 @@ Six rules keep the layers honest:
    once, webhook secrets live only in the environment, and a settings error never repeats the
    value it rejects.
 6. **Every wait has a limit.** Every connection the service opens carries limits on statements,
-   lock waits and idle transactions, and every wait for a connection is bounded too. When a limit
-   runs out, the API answers `503` and the worker tries again. See
-   [Bounded waits](#bounded-waits).
+   lock waits and idle transactions, and is checked for them before it is used. Every wait for a
+   connection, and for a thread, is bounded too. When a limit runs out, the API answers `503` and
+   the worker tries again. See [Bounded waits](#bounded-waits).
 7. **Logs and metrics carry identifiers, never content.** No log line holds a request or event
    body, an API key or a secret, and no metric label has a value per delivery. IDs go in the logs;
    labels name routes, outcomes, statuses and producers. See [Observability](#observability).
@@ -600,6 +603,8 @@ logs the error and tries again on its next poll.
 | The claim of a worker that died | Other workers | `CLAIM_TIMEOUT_SECONDS` | 60 s | Another worker takes the delivery over. |
 | The database, while a worker starts | Worker | None, on purpose | | It tries again every `POLL_INTERVAL_SECONDS` and logs each try. A database that starts after the worker is normal. |
 | A slow client reading its response | Nobody | Not needed | | The request's session ends before the response is sent, so it holds nothing. |
+| A thread to run a request in | Requests beyond the threads | `MAX_CONCURRENT_REQUESTS` | 40 requests | `503` at once, with `Retry-After`. `/health` is not counted. |
+| Requests in progress, when the API stops | The host that stops it | `GRACEFUL_SHUTDOWN_SECONDS` in `server.py` | 20 s | Uvicorn cancels them, before the host's own deadline. |
 
 ### Limits set on every connection
 
@@ -622,6 +627,24 @@ The limits hold for every statement the service runs and for nothing else, so an
   worker logs it as a database error. The pool replaces the connection.
 - The worker's log names the reason, such as `database error (canceling statement due to lock
   timeout)`, so a lock held too long is not mistaken for an outage.
+
+The limits travel as startup options, so whatever sits between the service and PostgreSQL must
+pass them on. A connection pooler in transaction mode cannot: it runs each transaction on
+whichever server connection is free, so it cannot keep one client's session settings. PgBouncer
+as it comes refuses them (`unsupported startup parameter in options: statement_timeout`); told
+to ignore them, it drops them without a word, and every limit is 0, which means none. Neon's
+pooled endpoint is PgBouncer; its direct endpoint passes the options on.
+
+So `db.create_limited_engine` checks every new connection before the pool hands it out. The
+`connect` event reads the three settings from `pg_settings` and compares them with what was sent,
+then ends the transaction the query began. A `do_connect` hook recognizes a pooler's refusal. In
+both cases the connection is closed unused, and `DatabaseLimitsMissing` is raised, naming the
+settings or the refusal, and the fix: a direct connection. It counts as the database being
+unavailable, so the API answers `503`, and `/ready` gives the reason. The worker exits at startup
+instead of waiting, because only a new `DATABASE_URL` helps, and `webhook-admin` prints the
+message without a traceback. Migrations use the same engine factory, for their lock timeout. The
+check costs one query per new connection, which the pool keeps; `dev/probes/pooler.py` runs every
+process against a real PgBouncer in both modes.
 
 ### The lock queue and migrations
 
@@ -703,8 +726,12 @@ database itself.
 - `/health` does not use the database. If it did, a database outage would make every API instance
   look dead, and restarting them all would not bring the database back. It would only add
   restarts and dropped requests to the outage.
-- `/ready` answers `503` with a reason when the database is unavailable or too busy, or when its
-  schema is behind the code. It needs no API key, because whatever routes traffic calls it.
+- `/ready` answers `503` with a reason when the database is unavailable or too busy, does not
+  apply the service's limits, or has a schema that is behind the code. It needs no API key,
+  because whatever routes traffic calls it.
+- `/health` runs on the event loop, not in a thread, and is not counted towards
+  `MAX_CONCURRENT_REQUESTS`, so it answers even when every thread is busy. A host that restarts
+  an API whose health check fails would otherwise turn an overload into an outage.
 - "Recent enough" means at least `schema.REQUIRED_REVISION`, not exactly it. Migrations run
   before new code replaces old code, so for a while old code runs against the newer schema, and
   each migration must keep it working: add first, and remove only once no code uses the old
@@ -858,6 +885,60 @@ On a large table, migration `0005` would be written differently: the index built
 separately, so that neither blocks writes for long. The tables here are small enough for the plain
 forms.
 
+## Deployment
+
+The service runs on Render's and Neon's free plans; [DEPLOYMENT.md](docs/DEPLOYMENT.md) is the
+runbook. Three constraints shaped it: Render's free plan has web services only, which sleep after
+15 minutes without a request; it has no pre-deploy command; and Neon's free plan suspends the
+database after 5 minutes without activity.
+
+```mermaid
+flowchart TB
+    subgraph C["Container: webhook-api-and-worker (PID 1)"]
+        A["python -m webhook_service.server<br/>on 0.0.0.0:$PORT"]
+        W["python -m webhook_service.worker.main"]
+    end
+    R[Render] -->|"SIGTERM"| C
+    C -->|"SIGTERM, once"| A
+    C -->|"SIGTERM, once"| W
+    A -. "exits" .-> C
+    W -. "exits" .-> C
+```
+
+- **One container, two processes.** Background workers are not free, so `webhook-api-and-worker`
+  starts the API and a worker as children, each in its own process group, so that Ctrl+C in a
+  terminal reaches only the supervisor. It passes `SIGTERM` or `SIGINT` on to both as `SIGTERM`,
+  because Uvicorn takes a second `SIGINT` as an order to quit at once. When either child exits,
+  it stops the other and exits with that child's status, or 1 if it was 0: a pair with a missing
+  half must not keep running, accepting events that nobody sends. Restarting is left to the
+  platform, which counts restarts and shows them.
+- **Migrations before code.** The `migrate` job in CI runs `alembic upgrade head` after every
+  other check passed, and Render deploys a commit only once all its checks have passed
+  (`autoDeployTrigger: checksPass`). Old code keeps running against the new schema meanwhile,
+  which the schema check allows and every migration must support. Running migrations when a
+  container starts would race between the two instances that overlap during a deploy.
+- **Liveness as the health check.** Render stops routing to an instance whose check fails for 15
+  seconds, and restarts it after 60. A database outage must not restart the API, so Render checks
+  `/health`. A worker that cannot start stops the container, which shows as a failed deploy or a
+  service that keeps restarting.
+- **Stopping.** Render sends `SIGTERM` and waits `maxShutdownDelaySeconds`, 60 in `render.yaml`,
+  before `SIGKILL`. The API stops taking connections and gives its requests up to 20 seconds; the
+  worker finishes its delivery, at most about 15 seconds for the attempt plus the bounded
+  database calls. Idle, the container stopped in 0.43 seconds.
+- **Sleeping.** Only incoming requests keep a free service awake, so the worker sends only while
+  something uses the API. A retry due while it sleeps is sent at the next request; attempts are
+  not used up, only delayed. While a free service wakes, Render holds a program's request until
+  the application answers, measured at 48 seconds, and gives browsers a `503` page. A webhook
+  sent to a sleeping receiver times out and is retried, so it is never marked delivered by a
+  placeholder.
+- **Direct database connection.** The limits on every connection need it; see
+  [Limits set on every connection](#limits-set-on-every-connection). The service and the
+  database are both in Frankfurt.
+- **One image for everything.** The `Dockerfile` builds the API, the worker, `webhook-admin`, the
+  migrations and the test receiver into one image without a source tree, run as a user without
+  privileges. Compose runs each as a service of its own, which is how a paid deployment would run
+  them too.
+
 ## Security model
 
 Trust crosses three boundaries, and each has its own proof:
@@ -954,13 +1035,28 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 - `WEBHOOK_SECRETS` is a list of `SecretStr`, which prints as `**********`.
 - The API reads its settings at startup, so an invalid value stops it with a clear message instead
   of failing every request with `500`.
-- `.env` is ignored by Git, and `.env.example` holds no secret.
+- `.env` is ignored by Git, and `.env.example` holds no secret. The Docker build context is an
+  allowlist, so `.env` never reaches an image either.
+- On Render, secrets are asked for when the Blueprint is applied and stored by Render, never in
+  `render.yaml`. The database password reaches CI only as a secret of the `production`
+  environment, used by the one job that migrates.
+- The test receiver refuses to listen anywhere but on this machine without `WEBHOOK_SECRETS`, so
+  that it never accepts unsigned webhooks from the internet, and without `RECEIVER_TOKEN`, which
+  guards what it received and its mode.
+
+### Build and supply chain
+
+- Actions are pinned by commit, base images by digest, and Python packages by `uv.lock`, so a
+  build uses exactly what was tested. Dependabot proposes updates, which go through CI.
+- CI audits the packages the service runs with against known vulnerabilities (`pip-audit`), and
+  a failed audit blocks the deploy like any failed check.
+- The container runs as a user without privileges, and holds no compiler or source tree.
 
 ### Not covered
 
 - **Encryption in transit.** A signature proves who sent a webhook and that it is unchanged, not
-  that nobody read it. TLS belongs to the deployment: a reverse proxy in front of the API, and an
-  `https://` receiver.
+  that nobody read it. TLS belongs to the deployment: on Render, the services are reached over
+  HTTPS, and the receiver's URL is `https://`. Elsewhere, a reverse proxy in front of the API.
 - **Rate limits.** A producer with a valid key can submit as fast as the database accepts.
 - **Key expiry and usage.** Keys are valid until revoked, and their last use is not recorded.
 - **Public-key signatures.** With one receiver run by the same team, a shared secret is enough.
@@ -1051,6 +1147,11 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | A producer retries a request after its delivery was purged | The key is unknown again, so a new delivery is stored | A copy that the receiver cannot recognize. It cannot happen within `IDEMPOTENCY_WINDOW_DAYS`, because retention may not be shorter. |
 | `RETENTION_DAYS` is set below `IDEMPOTENCY_WINDOW_DAYS` | Every process, the purge included, refuses to start | No key is purged while producers may still retry with it. |
 | A replay and a purge run at the same time | The purge skips the rows the replay holds | The replayed deliveries are `pending` afterwards, and are kept. |
+| `DATABASE_URL` goes through a pooler that refuses or drops the limits | Each new connection is checked and closed unused | The worker and the migrations refuse to start, `webhook-admin` explains, and the API answers `503` with the fix in `/ready`. |
+| More requests arrive than the API has threads | The ones beyond `MAX_CONCURRENT_REQUESTS` get `503` at once | Nothing queues in memory; `/health` still answers. Producers retry. |
+| The worker in `webhook-api-and-worker` exits, for any reason | The supervisor stops the API and exits | The platform restarts the pair, or shows a failed deploy. |
+| The free Render service is asleep | The first request waits about a minute while it wakes | Retries due meanwhile are sent once it is awake. |
+| A migration fails in CI | The `migrate` check fails | Render does not deploy the commit; the old code keeps running. |
 
 ## Design decisions
 
@@ -1121,6 +1222,13 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | Synchronous code | `async` throughout | Simpler to reason about and test. Throughput comes from running more workers. |
 | HTTPX2 | HTTPX | The maintained continuation of HTTPX, by Pydantic, with the same API. |
 | Alembic migrations checked in CI | `create_all` | A reviewable schema history, data migrations, and drift detection. |
+| The API and a worker as child processes of one supervisor | The worker as a thread in the API | Only the main thread gets signals, so the worker's clean stop and checks would change. As processes, both are the same as on a paid plan, where they run apart. |
+| Stop the pair when either half stops | Restart the half inside the container | The platform restarts, counts and shows restarts. A worker restarting forever inside a healthy-looking container would leave an API accepting events that nobody sends. |
+| Check every new connection for the limits | Trust the configuration, or `SET` the limits after connecting | A pooler drops them without a sign, and behind one a `SET` lands on a server connection that the next client then uses. |
+| Migrations in CI, before Render deploys | At container start, or Render's pre-deploy command | Two instances overlap during a deploy and would race; the pre-deploy command is paid. CI runs them once, with retries, and blocks the deploy if they fail. |
+| `/health` as Render's health check | `/ready` | Render restarts an instance that fails it for a minute, which cures no database outage. |
+| A limit on requests in progress, in a middleware | Uvicorn's `--limit-concurrency` | Uvicorn counts open connections, idle ones too, and answers without `Retry-After`. |
+| Free plans, sleeping | A paid, always-on service | A demonstration costs nothing. Retries wait for the next request; [paid plans](docs/DEPLOYMENT.md#beyond-the-free-plans) remove that. |
 
 ## Testing strategy
 
@@ -1163,12 +1271,22 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   error in the worker loop.
 - **A concurrency test** runs four worker threads against thirty deliveries with futures, so an
   error or a hang in any thread fails the test, and checks that no delivery was claimed twice.
-- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 79 safeguards in turn,
-  from the commit before `202` to the replay's rate, runs the tests that must catch it, and puts
-  the code back. Every removal makes a specific test fail. A removal whose code is no longer found
-  is reported too, so the list cannot go stale unnoticed. The checks were first done by hand, in
-  milestones 4.1 to 5.3; 5.3.1 made them a script anyone can run, locally or from a manual
-  GitHub workflow.
+- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 104 safeguards in
+  turn, from the commit before `202` to the check that every connection has the limits, runs the
+  tests that must catch it, and puts the code back. Every removal makes a specific test fail. A
+  removal whose code is no longer found is reported too, so the list cannot go stale unnoticed.
+  The checks were first done by hand, in milestones 4.1 to 5.3; 5.3.1 made them a script anyone
+  can run, locally or from a manual GitHub workflow. Its test runs write no bytecode, which a
+  mutation undone within the same second could otherwise leave behind.
+- **Deployment tests**: the supervisor runs real child processes that record which signal stopped
+  them and their process group; the database-limit checks simulate both pooler behaviors on the
+  psycopg dialect, and `dev/probes/pooler.py` uses a real PgBouncer; the limit on requests in
+  progress is tested on the middleware and through the real app, with a request held on a row
+  lock; the test receiver's token and its refusal to listen publicly without secrets are tested
+  too.
+- **The image is tested end to end in CI**: built, started with Compose, and checked by
+  `deploy/smoke_test.py`, which submits an event and asks the receiver whether it arrived. The
+  same script checks a deployment on Render.
 - **Observability tests** read the JSON log lines and the metrics' values before and after an
   action, because the metrics are global to the test process: a request's fields and request ID,
   that no line holds an API key or event data, counts by route template, the queue read from real
@@ -1192,23 +1310,18 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 - **A demo**, `dev/demo.py`, runs the real processes, kills a real worker, freezes a
   transaction, and replays a rejected delivery while reading the metrics. It is a demonstration
   rather than a CI test, because it depends on timing.
-- **CI** (GitHub Actions) runs Ruff, the format check, `alembic upgrade head`, `alembic check`
-  and the whole test suite against a PostgreSQL service container, then the alert-rule tests and
-  the JavaScript interoperability check. The mutation script runs from a manual workflow, because
-  it takes about ten minutes.
+- **CI** (GitHub Actions) runs Ruff, the format check, `mypy --strict`, `alembic upgrade head`,
+  `alembic check` and the whole test suite against a PostgreSQL service container; the alert-rule
+  tests and the Prometheus configuration check; the JavaScript interoperability check; a
+  vulnerability audit of the runtime packages; and the image's smoke test, with `render.yaml`
+  checked against Render's schema. On `main`, once all of them pass, it migrates the production
+  database. The mutation script runs from a manual workflow, because it takes several minutes.
+  In 5.4 the test suite also passed on PostgreSQL 17, which Neon may run.
 
 ## Limitations and future work
 
-Planned for the rest of milestone 5:
-
-- **5.4, deployment** to Render's and Neon's free plans: a container image running the API and
-  a worker together, and a demo receiver; Neon's direct connection, with a startup check that the
-  database limits really apply; migrations run by CI before Render deploys; a shutdown grace
-  period longer than an attempt; a limit on concurrent requests; a Compose file with Prometheus;
-  a runbook; and actions pinned by SHA, type checking and a dependency audit in CI. See
-  [the plan](docs/MILESTONES.md#the-rest-of-milestone-5-planned).
-
-Known gaps:
+Milestone 5 is complete, and the service's features are frozen; next, producers such as
+CarRental use it. Known gaps:
 
 - An idempotency key lasts as long as its delivery. Retention may not undercut
   `IDEMPOTENCY_WINDOW_DAYS`, but nothing stops a producer from retrying later than the window.
@@ -1229,5 +1342,8 @@ Known gaps:
   transport.
 - A query already sent to a database that freezes while its network stack keeps answering waits
   until the database resumes. See [Dead and frozen connections](#dead-and-frozen-connections).
-- A request waiting for one of the API's threads is not limited: under overload, requests queue
-  inside the server. A limit on concurrent requests is planned for 5.4.
+- On Render's free plan the service sleeps, so retries are delayed until the next request wakes
+  it, the first request waits about a minute, and the metrics are off. One instance, no
+  private network. See [What the free plans mean](docs/DEPLOYMENT.md#what-the-free-plans-mean).
+- `MAX_CONCURRENT_REQUESTS` is per API process, and the same for every producer: one busy producer
+  can take every place.

@@ -1,10 +1,10 @@
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import pool
 
 from webhook_service.config import get_settings
-from webhook_service.db import milliseconds
+from webhook_service.db import create_limited_engine, milliseconds
 from webhook_service.models import Base
 
 config = context.config
@@ -38,11 +38,12 @@ def run_migrations_online() -> None:
     # While a migration waits for a lock, every later query on that table queues behind it,
     # even plain reads. So a migration gives up after DATABASE_LOCK_TIMEOUT_SECONDS, and is run
     # again later, rather than stall the service behind a long transaction. Its statements have
-    # no time limit: changing data can take as long as it needs.
-    engine = create_engine(
+    # no time limit: changing data can take as long as it needs. Through a connection pooler the
+    # lock timeout would be lost, so a connection without it is refused.
+    engine = create_limited_engine(
         database_url,
+        {"lock_timeout": milliseconds(lock_timeout_seconds)},
         poolclass=pool.NullPool,
-        connect_args={"options": f"-c lock_timeout={milliseconds(lock_timeout_seconds)}"},
     )
     with engine.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)

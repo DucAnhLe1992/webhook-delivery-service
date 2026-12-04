@@ -43,6 +43,9 @@ class Settings(BaseSettings):
 
     # API: the largest request body it reads, in bytes, which limits the size of an event.
     max_event_bytes: PositiveInt = 65536
+    # API: how many requests it handles at once. One more gets 503 at once. The default is the
+    # number of threads the routes run in, so no request waits for a thread.
+    max_concurrent_requests: PositiveInt = 40
 
     # The only destination. Producers never choose where a webhook goes, which keeps
     # the service from being used to make requests to arbitrary addresses (SSRF). Deliveries
@@ -84,6 +87,10 @@ class Settings(BaseSettings):
     # kept with its delivery, so this may not be shorter than the idempotency window.
     retention_days: PositiveInt = 30
 
+    # The test receiver (webhook-receiver): a password for its /received and /mode endpoints,
+    # which it needs to listen anywhere but on this machine.
+    receiver_token: SecretStr | None = None
+
     @model_validator(mode="after")
     def lock_timeout_is_shorter(self) -> Self:
         # Waiting for a lock counts towards the statement timeout, so a lock timeout that is not
@@ -106,6 +113,17 @@ class Settings(BaseSettings):
                 "stored and sent again"
             )
         return self
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def use_psycopg(cls, value: object) -> object:
+        # Hosts such as Neon give URLs starting with postgresql:// or postgres://, which
+        # SQLAlchemy would open with psycopg2. The service has psycopg (version 3) instead.
+        if isinstance(value, str):
+            scheme, separator, rest = value.partition("://")
+            if separator and scheme in ("postgres", "postgresql"):
+                return f"postgresql+psycopg://{rest}"
+        return value
 
     @field_validator("webhook_secrets", mode="before")
     @classmethod

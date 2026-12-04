@@ -9,6 +9,7 @@ Who should read what:
 | You are… | Read |
 |---|---|
 | Running the service | [Concepts](#1-concepts), [Running the service](#2-running-the-service), [Configuration](#7-configuration-reference) |
+| Deploying it on Render and Neon | [DEPLOYMENT.md](DEPLOYMENT.md) |
 | Building a producer, an app that sends events | [Submitting events](#3-submitting-events), [Tracking deliveries](#4-tracking-deliveries) |
 | Building a receiver, an app that gets webhooks | [Receiving webhooks](#5-receiving-webhooks) |
 | Curious how it all fits together | [How a delivery flows](#6-how-a-delivery-flows) |
@@ -116,7 +117,7 @@ covers the rest.
 Use one terminal per process:
 
 ```bash
-uv run python dev/receiver.py   # a test receiver on :9000
+uv run webhook-receiver         # a test receiver on :9000
 uv run webhook-api --reload     # the API on :8000, its metrics on :8001
 uv run webhook-worker           # a worker, its metrics on :8002
 ```
@@ -164,6 +165,7 @@ the same message, and fields to search by; see [Logs](#logs). Other worker messa
 | `stopping after the current delivery`, then `stopped` | A clean stop after Ctrl+C or `SIGTERM`. |
 | `WEBHOOK_SECRETS is not set, and the worker does not send unsigned webhooks…`, and the worker exits | No webhook secret is configured. See [First-time setup](#first-time-setup). |
 | `The worker cannot start: the database schema is at revision 0003, and this version of the service needs 0004 or later…`, and the worker exits | The migrations have not been run. Run `uv run alembic upgrade head`, then start the worker again. |
+| `The worker cannot start: the database refused the time limits…` or `…does not apply the time limits…`, and the worker exits | `DATABASE_URL` points to a connection pooler. Use a direct connection; see [Troubleshooting](#troubleshooting). |
 
 ### Watching it work: the demo
 
@@ -194,11 +196,49 @@ workers the same settings, except that workers on one machine each need their ow
 `WORKER_METRICS_PORT`, or `0` for none. A worker whose port is taken warns and works without
 metrics.
 
+### Running it all in containers
+
+`compose.yaml` can run the whole service from the `Dockerfile`'s image, next to its database:
+
+```bash
+docker compose --profile app up -d --build                          # migrations, API, worker, receiver
+docker compose --profile app --profile observability up -d --build  # and Prometheus on :9090
+docker compose run --rm api webhook-admin create-producer carrental # a producer, in a container
+docker compose --profile app logs -f worker
+docker compose --profile app --profile observability down           # the data is kept
+```
+
+The `migrate` service runs `alembic upgrade head` and exits; the API and the worker start once it
+has succeeded. The API is on `127.0.0.1:8000` and the receiver on `127.0.0.1:9000`, with the
+token `local` unless `RECEIVER_TOKEN` is set. They use the same `webhooks` database as the
+processes started with `uv run`, so stop one set before starting the other. `WEBHOOK_SECRETS` comes
+from your environment or `.env`, which Compose reads too; without it the worker and the receiver
+refuse to start. The metrics ports are published nowhere: only Prometheus, on the Compose network,
+reaches them, and evaluates the [alert rules](#alerts) on them at http://127.0.0.1:9090/alerts.
+
+### The API and a worker in one process
+
+`uv run webhook-api-and-worker` starts the API and a worker as two child processes, for hosts that
+run one command per service, such as Render's free plan. Each child is the same as when started
+alone. Ctrl+C or `SIGTERM` stops both cleanly. If either stops by itself, even cleanly, the other
+is stopped too, and the command exits with a failure, so that whatever runs it restarts the pair:
+
+```text
+23:50:03 [api-and-worker] started the API (pid 141551) and the worker (pid 141552)
+23:50:06 [worker] stopped
+23:50:07 [api-and-worker] the worker exited with status 0, so the API is stopped too
+23:50:07 [api-and-worker] stopped
+```
+
+Elsewhere, run them apart, so that each restarts and scales on its own.
+[DEPLOYMENT.md](DEPLOYMENT.md) runs it on Render, with the database on Neon.
+
 ### Stopping
 
 | What | How | Effect |
 |---|---|---|
-| API | Ctrl+C | Stops accepting. Stored deliveries are unaffected. |
+| API | Ctrl+C | Stops accepting, and gives the requests in progress up to 20 seconds. Stored deliveries are unaffected. |
+| API and worker together | Ctrl+C or `SIGTERM` to `webhook-api-and-worker` | Both stop as they do alone. |
 | Worker | Ctrl+C or `kill <pid>` (`SIGTERM`) | Finishes the current delivery (at most a few seconds), then exits. |
 | Worker, forcibly | `kill -9 <pid>` | Stops at once. Its current delivery is retried by another worker after `CLAIM_TIMEOUT_SECONDS`. |
 | Database | `docker compose stop` | Data is kept. The API answers `503`, `/ready` reports it not ready, and workers wait until it is back. |
@@ -232,6 +272,12 @@ Version 0.5.3.1 needs no migration, but changes two things you may notice. `MAX_
 defaults to 33 instead of 8, so deliveries keep retrying for about a day instead of 21 minutes;
 set it to 8 to keep the old behavior. And the new `IDEMPOTENCY_WINDOW_DAYS` defaults to 7: every
 process refuses to start if `RETENTION_DAYS` is shorter.
+
+Version 0.5.4 needs no migration either. The test receiver is now the command
+`uv run webhook-receiver`, instead of `uv run python dev/receiver.py`. Every process now refuses
+a `DATABASE_URL` that goes through a connection pooler, which would have dropped the database
+limits without a word; and the API answers `503` at once beyond `MAX_CONCURRENT_REQUESTS`
+requests in progress, 40 by default.
 
 ## 3. Submitting events
 
@@ -771,17 +817,26 @@ content. In production, the receiver should use HTTPS.
 
 ### The test receiver
 
-`dev/receiver.py` is a receiver for experiments. It keeps everything in memory.
+`webhook-receiver` is a receiver for experiments, and for the deployment on Render. It keeps the
+latest 1,000 webhooks in memory.
 
 ```bash
-uv run python dev/receiver.py [--mode ok|slow|error|reject] [--port 9000] [--slow-seconds 10]
-                              [--secret whsec_...]
+uv run webhook-receiver [--mode ok|slow|error|reject] [--host 127.0.0.1] [--port 9000]
+                        [--slow-seconds 10] [--secret whsec_...]
 ```
 
 It checks every webhook's signature with the secrets in `WEBHOOK_SECRETS`, from the environment or
 `.env`, or with the ones given with `--secret`, which can be repeated. A webhook that fails the
 check gets `401` and is not processed. With no secret at all, it logs a warning and accepts
-everything.
+everything, which it allows only on `127.0.0.1`. The port defaults to `$PORT`, then 9000.
+
+On any other address, where others may reach it, it refuses to start without `WEBHOOK_SECRETS`,
+so that only signed webhooks get in, and without `RECEIVER_TOKEN`, a password for `/received` and
+`/mode`. Send it as `Authorization: Bearer <token>`:
+
+```bash
+curl -H "Authorization: Bearer $RECEIVER_TOKEN" https://webhook-receiver.onrender.com/received
+```
 
 | Mode | Behaviour |
 |---|---|
@@ -793,8 +848,9 @@ everything.
 | Endpoint | Purpose |
 |---|---|
 | `POST /webhooks` | Checks the signature, then receives the webhook and logs `processed (first time)` or `processed (DUPLICATE)`. |
-| `PUT /mode/{mode}` | Switches the mode without a restart: `curl -X PUT localhost:9000/mode/slow`. |
-| `GET /received` | Every processed `webhook-id`, with how many times it was processed, its payload, and the latest copy exactly as it arrived (the signed headers and the raw body), for replay experiments. |
+| `PUT /mode/{mode}` | Switches the mode without a restart: `curl -X PUT localhost:9000/mode/slow`. Needs the token, if there is one. |
+| `GET /received` | Every processed `webhook-id`, with how many times it was processed, its payload, and the latest copy exactly as it arrived (the signed headers and the raw body), for replay experiments. Needs the token, if there is one. |
+| `GET /health` | `200` while it runs, for health checks. |
 
 Its log for the delivery above, where the mode was switched from `error` to `ok` between the
 attempts:
@@ -957,13 +1013,14 @@ Environment variables win. Copy `.env.example` to start.
 
 | Variable | Default | Used by | Meaning |
 |---|---|---|---|
-| `DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks` | API, worker, migrations, `webhook-admin` | PostgreSQL connection. |
+| `DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks` | API, worker, migrations, `webhook-admin` | PostgreSQL connection. `postgresql://` and `postgres://`, as hosts give them, work too. It must be a direct connection, not through a pooler such as PgBouncer or Neon's pooled endpoint, which cannot keep the limits below: every process checks, and refuses one. |
 | `DATABASE_CONNECT_TIMEOUT_SECONDS` | `5` | API, worker, `webhook-admin` | How long opening a connection may take. Whole seconds; the driver waits at least 2. |
 | `DATABASE_POOL_TIMEOUT_SECONDS` | `2` | API, worker | How long a request waits for a free connection from the pool before it gets `503`. |
 | `DATABASE_STATEMENT_TIMEOUT_SECONDS` | `5` | API, worker | How long one statement may run, waiting for locks included. PostgreSQL then cancels it. |
 | `DATABASE_LOCK_TIMEOUT_SECONDS` | `2` | API, worker, migrations | How long a statement may wait for a lock another transaction holds. Must be shorter than the statement timeout. Migrations give up after this long too. |
 | `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS` | `10` | API, worker | How long a transaction may sit idle between statements before PostgreSQL ends the session and releases its locks. The service's own transactions never sit idle; this ends those of a process that froze. |
 | `MAX_EVENT_BYTES` | `65536` | API | The largest request body the API reads, in bytes. A larger one gets `413`. |
+| `MAX_CONCURRENT_REQUESTS` | `40` | API | How many requests the API handles at once. One more gets `503` at once, with `Retry-After`. The default is the number of threads the routes run in. `/health` is not counted. |
 | `WEBHOOK_SECRETS` | none | Worker, test receiver | Secrets to sign webhooks with, separated by spaces. Each is `whsec_` and 24 to 64 random bytes in base64; `uv run webhook-admin new-webhook-secret` makes one. The worker does not start without one. Two only during a [rotation](#rotating-the-webhook-secret). |
 | `RECEIVER_URL` | `http://127.0.0.1:9000/webhooks` | Worker | The only destination. Deliveries waiting for a retry go to the value a worker has when it sends them, so changing it moves them to the new receiver. Give every worker the same value. |
 | `DELIVERY_TIMEOUT_SECONDS` | `5` | Worker | How long each network step of an attempt may take: connecting, sending, and waiting for the status code. It does not limit the attempt as a whole. |
@@ -979,6 +1036,8 @@ Environment variables win. Copy `.env.example` to start.
 | `WORKER_METRICS_PORT` | `8002` | Worker | The port of a worker's `/metrics`; `0` turns them off. Workers on one machine each need their own. |
 | `IDEMPOTENCY_WINDOW_DAYS` | `7` | API, worker, `webhook-admin` | How long a producer may repeat a request with the same `Idempotency-Key` and get the original delivery back. The longest a producer may keep retrying. |
 | `RETENTION_DAYS` | `30` | `webhook-admin purge` | How long a delivery is kept after it was delivered or failed. At least `IDEMPOTENCY_WINDOW_DAYS`, or every process refuses to start; see [Data retention](#data-retention). |
+| `RECEIVER_TOKEN` | none | Test receiver | A password for its `/received` and `/mode`. It needs one to listen anywhere but on `127.0.0.1`. |
+| `PORT` | none | API, test receiver | The port they listen on when no `--port` is given; then 8000 and 9000. Hosts such as Render set it. Read from the environment only, not from `.env`. |
 | `TEST_DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks_test` | Tests | Database for integration tests. It is created and migrated automatically. The tests delete all its data, so its name must end in `_test`, and it must not be the database `DATABASE_URL` names. |
 
 An invalid setting stops the API and the worker at startup. The message names the setting and the
@@ -1021,7 +1080,7 @@ or Kubernetes:
 | `GET /health` | `200 {"status": "ok"}` whenever the process answers. It does not use the database. | Restart the API if it stops answering. |
 | `GET /ready` | `200 {"status": "ready"}`, or `503` with a reason. | Send traffic only to ready instances. Do not restart one for being unready. |
 
-`/ready` answers `503` in two cases:
+`/ready` answers `503` in three cases:
 
 ```json
 {"status": "not ready", "detail": "the database is unavailable or too busy"}
@@ -1031,7 +1090,12 @@ or Kubernetes:
 {"status": "not ready", "detail": "the database schema is at revision 0003, and this version of the service needs 0004 or later. Run `uv run alembic upgrade head`."}
 ```
 
-Neither needs an API key. Keep `/health` free of the database: while the database is down,
+```json
+{"status": "not ready", "detail": "the database does not apply the time limits the service sets on its sessions (statement_timeout is 0 ms, not 5000 ms; …). DATABASE_URL may point to a connection pooler, such as PgBouncer or Neon's pooled endpoint, which cannot keep them. Use a direct (unpooled) connection."}
+```
+
+`/health` is not counted towards `MAX_CONCURRENT_REQUESTS`, and needs no thread, so it answers
+even while the API refuses other requests for being full. Neither needs an API key. Keep `/health` free of the database: while the database is down,
 restarting the API would not bring it back. In a probe with the database stopped, `/health`
 answered `200` and `/ready` answered `503` within a few milliseconds, and `/ready` was `200`
 again as soon as the database was back.
@@ -1389,6 +1453,9 @@ Change deliveries with `webhook-admin`, not by hand:
 | The worker or the API exits at start with a validation error; the API also logs `Application startup failed` | A setting is invalid, for example `CLAIM_TIMEOUT_SECONDS` is too small or a secret is malformed. The message names the setting, not its value. | Fix the setting. |
 | The worker exits at start: `WEBHOOK_SECRETS is not set` | No webhook secret is configured. | See [First-time setup](#first-time-setup). |
 | The worker exits at start: `The worker cannot start: the database schema is at revision …` or `the database has no tables yet` | The migrations have not been run on its database, or `DATABASE_URL` names another database. | Run `uv run alembic upgrade head` with the same `DATABASE_URL`. |
+| A process refuses: `the database refused the time limits the service sets on its sessions (unsupported startup parameter …)`, or `the database does not apply the time limits …` | `DATABASE_URL` goes through a connection pooler, such as Neon's pooled endpoint (`-pooler` in the host name). It refuses the limits, or drops them without a word. | Use the direct connection string. The API answers `503` meanwhile, and `/ready` says the same. |
+| `POST` returns `503` with `Too many requests are in progress, and this one was not read` | More than `MAX_CONCURRENT_REQUESTS` requests at once, usually because something holds them up, such as a slow database. | Producers retry. Find what holds the requests up; raise the limit only if the database keeps up. |
+| `webhook-receiver` refuses to start: `set WEBHOOK_SECRETS and RECEIVER_TOKEN to listen on 0.0.0.0` | It would accept unsigned webhooks, or show what it received, to anyone. | Set both, or listen on `127.0.0.1`. |
 
 ### Replaying failed deliveries
 
@@ -1480,13 +1547,16 @@ Retention is also how far back you can look: a purged delivery's history is gone
 - A database that freezes while its network stack keeps answering, as a paused container does,
   holds up queries already sent until it resumes. New connections still give up after
   `DATABASE_CONNECT_TIMEOUT_SECONDS`. Monitor the database itself.
-- Requests waiting for one of the API's threads are not limited: under overload they queue in the
-  server.
+- `MAX_CONCURRENT_REQUESTS` is shared by every producer, so one busy producer can take every
+  place.
+- On Render's free plan the service sleeps after 15 minutes without a request: the first request
+  waits about a minute, and retries wait for the next request. See
+  [DEPLOYMENT.md](DEPLOYMENT.md#what-the-free-plans-mean).
 - No ordering guarantee.
-- HTTPS is left to the deployment: a reverse proxy in front of the API, and an `https://`
-  `RECEIVER_URL`.
+- HTTPS is left to the deployment: on Render it is built in; elsewhere, a reverse proxy in front
+  of the API, and an `https://` `RECEIVER_URL`.
 
-Several of these are planned for the rest of milestone 5; see
+The service's features are frozen after milestone 5; see
 [ARCHITECTURE.md](../ARCHITECTURE.md#limitations-and-future-work).
 
 ## 10. Glossary
@@ -1502,6 +1572,7 @@ Several of these are planned for the rest of milestone 5; see
 | Claim | A worker's temporary, expiring ownership of a delivery. |
 | Claim token | The ID of the attempt holding the claim. Only the holder may save a result. In general this is called a fencing token. It guards the database, not the receiver. |
 | Claim timeout | How long a claim lasts. After that, another worker may take the delivery over; until one does, the original worker's result is still accepted. Message queues call this a visibility timeout. |
+| Connection pooler | A server between clients and PostgreSQL, such as PgBouncer, that shares a few database connections among many clients. In transaction mode it cannot keep one client's session settings, so the service needs a direct connection. |
 | Constant-time comparison | Comparing two values in a time that does not depend on where they differ, so response times do not tell an attacker how close a guess is. |
 | Counter, gauge, histogram | Prometheus metric types. A counter only goes up, such as attempts made, and `rate()` or `increase()` reads it. A gauge goes up and down, such as the number of due deliveries. A histogram counts observations, such as durations, in buckets, from which percentiles are estimated. |
 | Fingerprint | A hash of a request's content, used to detect a key reused with different content. |
@@ -1523,6 +1594,7 @@ Several of these are planned for the rest of milestone 5; see
 | Request ID | The ID of one request to the API, in its `X-Request-ID` header and in every log line about it. |
 | Retry window | How long after its first attempt a delivery's last one comes, if every attempt fails: about a day with the defaults. |
 | Scrape | Prometheus reading a process's `/metrics` page, every few seconds. |
+| Smoke test | A quick end-to-end check that a deployment works: `deploy/smoke_test.py` submits an event and follows it to the receiver. |
 | Secret rotation | Replacing a secret without downtime, by signing with, or accepting, both the old and the new one for a while. |
 | `SKIP LOCKED` | PostgreSQL's option to pass over rows another transaction has locked, instead of waiting. |
 | Statement timeout | How long one statement may run, lock waits included, before PostgreSQL cancels it. |

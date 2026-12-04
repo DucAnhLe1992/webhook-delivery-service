@@ -6,7 +6,7 @@ from fastapi import APIRouter, Response, status
 from pydantic import BaseModel
 
 from webhook_service.api.dependencies import SessionDep
-from webhook_service.db import storage_unavailable
+from webhook_service.db import DatabaseLimitsMissing, storage_unavailable
 from webhook_service.schema import schema_problem
 
 router = APIRouter(tags=["health"])
@@ -18,11 +18,12 @@ class Readiness(BaseModel):
 
 
 @router.get("/health")
-def health() -> dict[str, str]:
+async def health() -> dict[str, str]:
     """Liveness: the process is up and answering.
 
     It does not use the database. A database outage is not cured by restarting the API, so it
-    must not make the API look dead.
+    must not make the API look dead. Nor does it need one of the threads the other routes run
+    in, or count towards MAX_CONCURRENT_REQUESTS, so it answers even when the API is full.
     """
     return {"status": "ok"}
 
@@ -33,7 +34,8 @@ def health() -> dict[str, str]:
     responses={
         status.HTTP_503_SERVICE_UNAVAILABLE: {
             "model": Readiness,
-            "description": "The database cannot be reached, or its schema is behind the code",
+            "description": "The database cannot be reached, does not apply the service's "
+            "time limits, or its schema is behind the code",
         }
     },
 )
@@ -45,6 +47,8 @@ def ready(session: SessionDep, response: Response) -> Readiness:
     """
     try:
         problem = schema_problem(session.connection())
+    except DatabaseLimitsMissing as error:
+        problem = str(error)
     except Exception as error:
         if not storage_unavailable(error):
             raise

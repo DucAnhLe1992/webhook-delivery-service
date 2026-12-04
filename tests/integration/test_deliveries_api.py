@@ -9,7 +9,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from webhook_service.config import get_settings
+from webhook_service.api import concurrency_limit
+from webhook_service.config import Settings, get_settings
 from webhook_service.db import get_session
 from webhook_service.main import app
 from webhook_service.services import delivery_service
@@ -190,6 +191,43 @@ def test_a_request_that_waits_too_long_for_a_lock_gets_503(client, db, short_lim
     assert response.status_code == 503
     assert elapsed < 5
     assert "Retry with the same Idempotency-Key" in response.json()["detail"]
+
+
+def test_with_every_place_taken_a_request_gets_503_at_once(
+    client, db, monkeypatch, wait_until_blocked
+):
+    one_place = Settings(_env_file=None, max_concurrent_requests=1)
+    monkeypatch.setattr(concurrency_limit, "get_settings", lambda: one_place)
+    pool = ThreadPoolExecutor(max_workers=1)
+    with db.connect() as stuck:
+        # A request that inserted KEY and has not committed yet.
+        stuck.execute(
+            text(
+                "INSERT INTO deliveries (id, producer_id, event_type, payload, idempotency_key)"
+                " SELECT gen_random_uuid(), id, 'booking.confirmed', '{}', :key"
+                " FROM producers WHERE name = 'carrental'"
+            ),
+            {"key": KEY["Idempotency-Key"]},
+        )
+        try:
+            # Waits for that insert to end, holding the only place.
+            waiting = pool.submit(client.post, "/deliveries", json=EVENT, headers=KEY)
+            wait_until_blocked()
+            started = time.monotonic()
+            refused = client.post("/deliveries", json=EVENT, headers={"Idempotency-Key": "other"})
+            elapsed = time.monotonic() - started
+            health = client.get("/health")
+        finally:
+            stuck.rollback()
+        held = waiting.result(timeout=10)
+    pool.shutdown()
+
+    assert refused.status_code == 503
+    assert refused.headers["retry-after"] == "5"
+    assert elapsed < 1
+    assert health.status_code == 200
+    # The request that held the place carries on once the lock is released.
+    assert held.status_code == 202
 
 
 class CommitThenConnectionLost(Session):
