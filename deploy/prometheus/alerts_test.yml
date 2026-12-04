@@ -1,0 +1,122 @@
+# Unit tests for alerts.yml: promtool replays these series through the rules and checks which
+# alerts fire, minute by minute. Run with:
+#   docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  - name: a backlog that keeps growing pages after five minutes over the threshold
+    interval: 1m
+    input_series:
+      # No worker runs: the oldest due delivery waits a minute longer every minute.
+      - series: 'webhooks_queue_oldest_due_seconds{instance="api:8001", job="webhook-api"}'
+        values: '0+60x20'
+    alert_rule_test:
+      - eval_time: 10m  # Over 300 s since 6m, but not yet for five minutes.
+        alertname: WebhookDeliveriesWaiting
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: WebhookDeliveriesWaiting
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A due delivery has waited 11m 0s for a worker."
+
+  - name: a short spike does not page
+    interval: 1m
+    input_series:
+      - series: 'webhooks_queue_oldest_due_seconds{instance="api:8001", job="webhook-api"}'
+        values: '0 900 900 900 0x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: WebhookDeliveriesWaiting
+        exp_alerts: []
+
+  - name: an API that cannot read the database pages after two minutes
+    interval: 1m
+    input_series:
+      - series: 'webhooks_database_up{instance="api:8001", job="webhook-api"}'
+        values: '1 1 0x10'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: WebhookDatabaseUnreadable
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: WebhookDatabaseUnreadable
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "api:8001", job: webhook-api}
+            exp_annotations:
+              summary: "api:8001 cannot read the queue from the database."
+
+  - name: a worker Prometheus cannot scrape pages after five minutes
+    interval: 1m
+    input_series:
+      - series: 'up{instance="worker:8002", job="webhook-worker"}'
+        values: '1 0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: WebhookTargetDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: WebhookTargetDown
+        exp_alerts:
+          - exp_labels: {severity: page, instance: "worker:8002", job: webhook-worker}
+            exp_annotations:
+              summary: "Prometheus cannot scrape webhook-worker at worker:8002."
+
+  - name: mostly failing attempts open a ticket after ten minutes
+    interval: 1m
+    input_series:
+      - series: 'webhooks_attempts_total{outcome="delivered", error_category="none", job="webhook-worker"}'
+        values: '0+1x30'
+      - series: 'webhooks_attempts_total{outcome="retryable_failure", error_category="connection_error", job="webhook-worker"}'
+        values: '0+9x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: WebhookAttemptsFailing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: WebhookAttemptsFailing
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Most attempts fail: is the receiver down or refusing webhooks?"
+
+  - name: the first failed delivery after a worker starts opens a ticket
+    interval: 1m
+    input_series:
+      # The worker creates the counter at 0 when it starts, so the step to 1 is seen.
+      - series: 'webhooks_deliveries_finished_total{status="failed", job="webhook-worker"}'
+        values: '0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: WebhookDeliveriesFailed
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "Deliveries failed in the last hour. Find out why, then replay them."
+
+  - name: a counter that appears only at its first increment hides that failure
+    interval: 1m
+    input_series:
+      # How the counter looked before milestone 5.3 created it at start: no step to see.
+      - series: 'webhooks_deliveries_finished_total{status="failed", job="webhook-worker"}'
+        values: '_ _ 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: WebhookDeliveriesFailed
+        exp_alerts: []
+
+  - name: an unexpected error in a worker opens a ticket
+    interval: 1m
+    input_series:
+      - series: 'webhooks_worker_errors_total{kind="unexpected", job="webhook-worker"}'
+        values: '0 0 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: WebhookWorkerBug
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "The worker hit an unexpected error. Its log has the traceback."

@@ -22,7 +22,7 @@ from webhook_service.db import describe_error, get_engine, storage_unavailable
 from webhook_service.domain import AttemptOutcome, AttemptResult, DeliveryStatus, ErrorCategory
 from webhook_service.logs import configure_logging
 from webhook_service.metrics import start_metrics_server, stop_metrics_server
-from webhook_service.retry import backoff_delay
+from webhook_service.retry import backoff_delay, describe_duration, retry_window
 from webhook_service.schema import schema_problem
 from webhook_service.schemas import WebhookMessage
 from webhook_service.sender import send_webhook
@@ -275,12 +275,24 @@ def main() -> None:
     metrics_server = start_metrics_server(
         settings.metrics_host, settings.worker_metrics_port, setting="WORKER_METRICS_PORT"
     )
+    window = retry_window(
+        settings.max_attempts,
+        base_seconds=settings.retry_base_delay_seconds,
+        max_seconds=settings.retry_max_delay_seconds,
+    )
     log.info(
-        "started (pid %d), sending to %s, signing with %d secret(s)",
+        "started (pid %d), sending to %s, signing with %d secret(s), retrying each delivery "
+        "for about %s",
         os.getpid(),
         settings.receiver_url,
         len(settings.webhook_secrets),
-        extra={"event": "worker_started", "pid": os.getpid()},
+        describe_duration(window),
+        extra={
+            "event": "worker_started",
+            "pid": os.getpid(),
+            "max_attempts": settings.max_attempts,
+            "retry_window_seconds": window.total_seconds(),
+        },
     )
     engine = get_engine()
     try:

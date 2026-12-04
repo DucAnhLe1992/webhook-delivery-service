@@ -277,5 +277,6 @@ def test_an_event_sent_in_chunks_is_held_to_the_size_limit(client, db):
     )
 
     # Without Content-Length, the size is only known by counting the body as it arrives.
+    # TestClient hands the app this body in one piece; test_body_limit.py sends it in many.
     assert "content-length" not in response.request.headers
     assert response.status_code == 413

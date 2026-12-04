@@ -57,8 +57,11 @@ class Settings(BaseSettings):
     webhook_secrets: Annotated[list[SecretStr], NoDecode] = []
 
     # Worker: a delivery gets at most max_attempts attempts. After a retryable failure it
-    # waits retry_base_delay_seconds, doubling each time up to retry_max_delay_seconds.
-    max_attempts: PositiveInt = 8
+    # waits retry_base_delay_seconds, doubling each time up to retry_max_delay_seconds. With
+    # the defaults the waits grow from 10 seconds to an hour, and the last attempt comes about
+    # a day after the first (retry.retry_window), so a receiver can be down for most of a day
+    # without a delivery failing.
+    max_attempts: PositiveInt = 33
     retry_base_delay_seconds: PositiveFloat = 10.0
     retry_max_delay_seconds: PositiveFloat = 3600.0
     # How long a claim lasts. If a worker has not saved its result by then, it is presumed
@@ -74,8 +77,11 @@ class Settings(BaseSettings):
     metrics_host: str = "127.0.0.1"
     api_metrics_port: int = Field(default=8001, ge=0, le=65535)
     worker_metrics_port: int = Field(default=8002, ge=0, le=65535)
-    # How long `webhook-admin purge` keeps a delivery after it was delivered or failed. Keep it
-    # longer than producers may retry a request: deleting a delivery frees its Idempotency-Key.
+    # How long a producer may repeat a request with the same Idempotency-Key and get the
+    # original delivery back. The service's promise to producers: they must not retry later.
+    idempotency_window_days: PositiveInt = 7
+    # How long `webhook-admin purge` keeps a delivery after it was delivered or failed. A key is
+    # kept with its delivery, so this may not be shorter than the idempotency window.
     retention_days: PositiveInt = 30
 
     @model_validator(mode="after")
@@ -86,6 +92,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 "DATABASE_LOCK_TIMEOUT_SECONDS must be shorter than "
                 "DATABASE_STATEMENT_TIMEOUT_SECONDS, or it would never be reached"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def retention_outlasts_the_idempotency_window(self) -> Self:
+        # Purging a delivery forgets its Idempotency-Key. A producer's retry inside the window
+        # would then be stored and sent again, as a new event the receiver cannot recognize.
+        if self.retention_days < self.idempotency_window_days:
+            raise ValueError(
+                "RETENTION_DAYS must be at least IDEMPOTENCY_WINDOW_DAYS: purging a delivery "
+                "forgets its Idempotency-Key, so a producer's retry within the window would be "
+                "stored and sent again"
             )
         return self
 

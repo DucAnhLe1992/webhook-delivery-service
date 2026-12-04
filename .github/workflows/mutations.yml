@@ -1,0 +1,29 @@
+name: Mutations
+
+# Removes each safeguard in turn and checks that a test notices: dev/mutations.py.
+# It takes about ten minutes, so it runs only when started by hand, from the Actions tab.
+on:
+  workflow_dispatch:
+
+jobs:
+  mutations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: webhooks
+          POSTGRES_PASSWORD: webhooks
+          POSTGRES_DB: webhooks
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U webhooks -d webhooks"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - run: uv sync --locked
+      - run: uv run python dev/mutations.py

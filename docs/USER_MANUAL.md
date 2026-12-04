@@ -68,7 +68,8 @@ What the service promises, in plain words:
   connection can fail just after the database saved it. Retrying with the same `Idempotency-Key`
   is safe either way.
 - **Every saved event is sent until it is delivered or clearly fails.** Failures are retried with
-  growing waits, up to `MAX_ATTEMPTS` attempts.
+  growing waits for about a day, up to `MAX_ATTEMPTS` attempts, so a receiver can be down for
+  hours without an event failing.
 - **An event may arrive more than once.** When the service cannot tell whether the receiver got it
   (a timeout, or a worker crash), it sends it again with the same `webhook-id`. Receivers must skip
   IDs they have already processed.
@@ -136,7 +137,7 @@ the receiver answered `500` to the first attempt and `200` to the retry 11 secon
 
 ```text
 01:28:38 [worker] metrics on http://127.0.0.1:8002/metrics
-01:28:38 [worker] started (pid 186013), sending to http://127.0.0.1:9000/webhooks, signing with 1 secret(s)
+01:28:38 [worker] started (pid 186013), sending to http://127.0.0.1:9000/webhooks, signing with 1 secret(s), retrying each delivery for about 24 h
 01:28:50 [worker] 73731487-6839-4966-b9b2-9b2a1a83054c attempt 1: failed (HTTP 500), retrying in 10s
 01:29:01 [worker] 73731487-6839-4966-b9b2-9b2a1a83054c attempt 2: delivered (HTTP 200, 2 ms)
 ```
@@ -226,6 +227,11 @@ Deliveries stored before the upgrade belong to the producer `legacy`, and are st
 Milestone 5.3 (version 0.5.3) adds migration `0005`: a column that lets a replayed delivery start a
 new set of attempts, and an index for the purge. A 0.5.3 worker does not start until it has run.
 The new settings all have defaults, and the metrics listen on `127.0.0.1:8001` and `:8002`.
+
+Version 0.5.3.1 needs no migration, but changes two things you may notice. `MAX_ATTEMPTS` now
+defaults to 33 instead of 8, so deliveries keep retrying for about a day instead of 21 minutes;
+set it to 8 to keep the old behavior. And the new `IDEMPOTENCY_WINDOW_DAYS` defaults to 7: every
+process refuses to start if `RETENTION_DAYS` is shorter.
 
 ## 3. Submitting events
 
@@ -385,7 +391,11 @@ To choose keys:
 - Bad keys: the booking ID alone, because it would be reused for `booking.cancelled` and rejected
   with `409`.
 - Keys belong to the producer that sends them: two producers can use the same key without
-  affecting each other. Keys never expire.
+  affecting each other.
+- **Retry within the idempotency window.** A key is remembered for at least
+  `IDEMPOTENCY_WINDOW_DAYS`, 7 days by default, after the request that first used it. A retry
+  after that may find the key forgotten, because old deliveries are purged with their keys, and
+  would then be stored and sent as a new event.
 
 ### Recommended integration: the transactional outbox
 
@@ -613,7 +623,7 @@ ON CONFLICT (webhook_id) DO NOTHING;
 Because the ID and the work commit together, a crash can never leave one without the other. Two
 copies can even arrive at the same moment, when a frozen worker's request and its replacement
 overlap. The same pattern handles that: the second insert waits for the first transaction, then
-inserts nothing. Keep IDs at least as long as the retry window, about 21 minutes with the default
+inserts nothing. Keep IDs at least as long as the retry window, about a day with the default
 settings. An operator can [replay](#replaying-failed-deliveries) a failed delivery until it is
 purged, so if replays may happen, keep IDs as long as `RETENTION_DAYS`, 30 days by default.
 CarRental already does the same for Stripe events, with its `stripe_events` table.
@@ -860,7 +870,19 @@ After a retryable failure, the wait doubles from `RETRY_BASE_DELAY_SECONDS` and 
 | 5 | 2.5 min | 160 s |
 | 6 | 5 min | 320 s |
 | 7 | 10.5 min | 640 s |
-| 8 | 21 min | none; the delivery becomes `failed` |
+| 8 | 21 min | 21 min |
+| 9 | 42.5 min | 43 min |
+| 10 | 85 min | 1 hour, the maximum |
+| 11 to 32 | one an hour | 1 hour |
+| 33 | about 24 h | none; the delivery becomes `failed` |
+
+The random variation can lengthen only the short early waits, and only shorten those at the maximum,
+so in practice the last attempt comes about 20 to 25 hours after the first. The worker logs the
+window its settings give when it starts: `retrying each delivery for about 24 h`.
+
+A receiver that comes back after an outage gets each waiting delivery at its next attempt: within
+the delivery's current wait, so within an hour at most. Deliveries that ran out of attempts
+during a longer outage are `failed`, and an operator [replays](#replaying-failed-deliveries) them.
 
 Each attempt can also start up to `POLL_INTERVAL_SECONDS` late, because an idle worker looks for
 due deliveries once per interval. That is why the example in
@@ -916,13 +938,14 @@ it the retry wait.
 A `delivered` or `failed` delivery stays as it is, with its history, until one of two operator
 commands changes it:
 
-- **Replay.** `webhook-admin replay` puts a `failed` delivery back to `pending`, due at once. It
-  keeps its ID, and so its `webhook-id`, and its history; the next attempt continues the
-  numbering. It also gets `MAX_ATTEMPTS` new attempts, with the retry waits starting again from
+- **Replay.** `webhook-admin replay` puts a `failed` delivery back to `pending`. A single one is due
+  at once; many become due one after another, 10 a second unless `--rate` says otherwise. It keeps
+  its ID, and so its `webhook-id`, and its history; the next attempt continues the numbering. It
+  also gets `MAX_ATTEMPTS` new attempts, with the retry waits starting again from
   `RETRY_BASE_DELAY_SECONDS`. To do that, the replay sets `attempt_base` to the number of attempts
   made so far, and the attempt limit and the retry delay count from it. Without it, a delivery
-  replayed after its eighth attempt would get a single attempt, and fail again at its first
-  error. See [Replaying failed deliveries](#replaying-failed-deliveries).
+  replayed after its last allowed attempt would fail again at its first error. See [Replaying failed
+  deliveries](#replaying-failed-deliveries).
 - **Purge.** `webhook-admin purge` deletes deliveries that were delivered or failed more than
   `RETENTION_DAYS` ago, with their attempts and their `Idempotency-Key`s. See
   [Data retention](#data-retention).
@@ -944,7 +967,7 @@ Environment variables win. Copy `.env.example` to start.
 | `WEBHOOK_SECRETS` | none | Worker, test receiver | Secrets to sign webhooks with, separated by spaces. Each is `whsec_` and 24 to 64 random bytes in base64; `uv run webhook-admin new-webhook-secret` makes one. The worker does not start without one. Two only during a [rotation](#rotating-the-webhook-secret). |
 | `RECEIVER_URL` | `http://127.0.0.1:9000/webhooks` | Worker | The only destination. Deliveries waiting for a retry go to the value a worker has when it sends them, so changing it moves them to the new receiver. Give every worker the same value. |
 | `DELIVERY_TIMEOUT_SECONDS` | `5` | Worker | How long each network step of an attempt may take: connecting, sending, and waiting for the status code. It does not limit the attempt as a whole. |
-| `MAX_ATTEMPTS` | `8` | Worker | Attempts per delivery before it is marked `failed`. |
+| `MAX_ATTEMPTS` | `33` | Worker | Attempts per delivery before it is marked `failed`. With the other defaults, the last comes about a day after the first. |
 | `RETRY_BASE_DELAY_SECONDS` | `10` | Worker | Wait after the first failed attempt; it doubles after each one. |
 | `RETRY_MAX_DELAY_SECONDS` | `3600` | Worker | Longest wait between attempts, jitter included. |
 | `CLAIM_TIMEOUT_SECONDS` | `60` | Worker | How long a claim lasts. Must be at least 3 × `DELIVERY_TIMEOUT_SECONDS`, or the worker refuses to start. |
@@ -954,7 +977,8 @@ Environment variables win. Copy `.env.example` to start.
 | `METRICS_HOST` | `127.0.0.1` | API, worker | The address the metrics ports listen on. Use a private address that Prometheus can reach, never a public one: the metrics have no authentication. |
 | `API_METRICS_PORT` | `8001` | API | The port of the API's `/metrics`; `0` turns them off. Never the API's own port: producers can reach that one, and the metrics name every producer. |
 | `WORKER_METRICS_PORT` | `8002` | Worker | The port of a worker's `/metrics`; `0` turns them off. Workers on one machine each need their own. |
-| `RETENTION_DAYS` | `30` | `webhook-admin purge` | How long a delivery is kept after it was delivered or failed. Longer than any producer may retry a request; see [Data retention](#data-retention). |
+| `IDEMPOTENCY_WINDOW_DAYS` | `7` | API, worker, `webhook-admin` | How long a producer may repeat a request with the same `Idempotency-Key` and get the original delivery back. The longest a producer may keep retrying. |
+| `RETENTION_DAYS` | `30` | `webhook-admin purge` | How long a delivery is kept after it was delivered or failed. At least `IDEMPOTENCY_WINDOW_DAYS`, or every process refuses to start; see [Data retention](#data-retention). |
 | `TEST_DATABASE_URL` | `postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks_test` | Tests | Database for integration tests. It is created and migrated automatically. The tests delete all its data, so its name must end in `_test`, and it must not be the database `DATABASE_URL` names. |
 
 An invalid setting stops the API and the worker at startup. The message names the setting and the
@@ -963,9 +987,12 @@ password in `DATABASE_URL`.
 
 Some guidance:
 
-- **Total retry window:** with base *b*, *n* attempts and no cap reached, the last attempt starts
-  about *b* × (2^(n−1) − 1) seconds after the first. That is 1,270 s, about 21 minutes, with the
-  defaults. Receivers must remember `webhook-id`s at least that long.
+- **Total retry window:** the last attempt starts the sum of all the waits after the first. With
+  the defaults, ten attempts take about 85 minutes, and then one an hour follows, so the 33rd
+  comes about a day after the first. The worker logs the window at startup. Receivers must
+  remember `webhook-id`s at least that long. A longer window survives longer receiver outages,
+  but a receiver back after an hour's outage still waits up to `RETRY_MAX_DELAY_SECONDS` for
+  each delivery's next attempt.
 - **Claim timeout:** too short, and slow but healthy workers lose their claims, causing extra
   duplicates. Too long, and deliveries from crashed workers wait longer to be recovered. The
   3 × rule covers a receiver that is slow at every step; a receiver that sends its status line a
@@ -977,9 +1004,10 @@ Some guidance:
   timeout short: a request that waits for a lock holds a thread and a pooled connection all that
   time. The service's connections also send TCP keepalives, so a connection that died without a
   word fails within about 25 seconds; that is fixed in `db.py`.
-- **Retention:** longer than any producer may keep retrying a request, outbox backlogs included,
+- **Idempotency window and retention:** set `IDEMPOTENCY_WINDOW_DAYS` to the longest a producer
+  may keep retrying a request, outbox backlogs included. `RETENTION_DAYS` must be at least that,
   and as long as you want to look back on deliveries. Receivers that may get replays should
-  remember `webhook-id`s as long.
+  remember `webhook-id`s as long as `RETENTION_DAYS`.
 
 ## 8. Operating the service
 
@@ -1163,55 +1191,39 @@ sum by (producer, result) (increase(webhooks_submissions_total[1h]))
 
 ### Alerts
 
-Alert on symptoms that need a person, not on every possible cause. These rules were loaded into a
-real Prometheus scraping the service, and `promtool check rules` accepts them:
+Alert on symptoms that need a person, not on every possible cause. The rules are in
+[`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml):
+
+| Alert | Fires when | Severity |
+|---|---|---|
+| `WebhookDeliveriesWaiting` | The oldest due delivery has waited more than 5 minutes, for 5 minutes | page |
+| `WebhookDatabaseUnreadable` | The API cannot read the queue from the database, for 2 minutes | page |
+| `WebhookTargetDown` | Prometheus cannot scrape the API or a worker, for 5 minutes | page |
+| `WebhookAttemptsFailing` | More than half of all attempts fail, for 10 minutes | ticket |
+| `WebhookDeliveriesFailed` | A delivery failed in the last hour | ticket |
+| `WebhookWorkerBug` | A worker hit an unexpected error in the last hour | ticket |
+
+The main one, as Prometheus reads it:
 
 ```yaml
-groups:
-  - name: webhook-delivery
-    rules:
-      - alert: WebhookDeliveriesWaiting
-        expr: max(webhooks_queue_oldest_due_seconds) > 300
-        for: 5m
-        labels:
-          severity: page
-        annotations:
-          summary: "A due delivery has waited {{ $value | humanizeDuration }} for a worker."
-      - alert: WebhookDatabaseUnreadable
-        expr: webhooks_database_up == 0
-        for: 2m
-        labels:
-          severity: page
-        annotations:
-          summary: "{{ $labels.instance }} cannot read the queue from the database."
-      - alert: WebhookTargetDown
-        expr: up{job=~"webhook-api|webhook-worker"} == 0
-        for: 5m
-        labels:
-          severity: page
-        annotations:
-          summary: "Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}."
-      - alert: WebhookAttemptsFailing
-        expr: |
-          sum(rate(webhooks_attempts_total{outcome!="delivered"}[10m]))
-            / sum(rate(webhooks_attempts_total[10m])) > 0.5
-        for: 10m
-        labels:
-          severity: ticket
-        annotations:
-          summary: "Most attempts fail: is the receiver down or refusing webhooks?"
-      - alert: WebhookDeliveriesFailed
-        expr: sum(increase(webhooks_deliveries_finished_total{status="failed"}[1h])) > 0
-        labels:
-          severity: ticket
-        annotations:
-          summary: "Deliveries failed in the last hour. Find out why, then replay them."
-      - alert: WebhookWorkerBug
-        expr: sum(increase(webhooks_worker_errors_total{kind="unexpected"}[1h])) > 0
-        labels:
-          severity: ticket
-        annotations:
-          summary: "The worker hit an unexpected error. Its log has the traceback."
+- alert: WebhookDeliveriesWaiting
+  expr: max(webhooks_queue_oldest_due_seconds) > 300
+  for: 5m
+  labels:
+    severity: page
+  annotations:
+    summary: "A due delivery has waited {{ $value | humanizeDuration }} for a worker."
+```
+
+The rules have unit tests,
+[`deploy/prometheus/alerts_test.yml`](../deploy/prometheus/alerts_test.yml): `promtool` feeds
+them metric series minute by minute, and checks which alerts fire and when. One test shows why
+the worker creates its counters at 0: a failure counter that appears only at its first increment
+fires nothing. CI runs the tests on every push. To run them yourself:
+
+```bash
+docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+  prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
 ```
 
 - **`WebhookDeliveriesWaiting` is the one to page on.** It fires whatever the cause: no worker
@@ -1367,6 +1379,8 @@ Change deliveries with `webhook-admin`, not by hand:
 | A producer's repeated request got a new delivery instead of `Idempotent-Replayed` | The first delivery was purged, which freed its `Idempotency-Key`. | Raise `RETENTION_DAYS` above the producer's longest retry; see [Data retention](#data-retention). |
 | A process logs `metrics are off: cannot listen on …` | Another process has the port, often a second worker on the same machine. | Give each process its own port, or `0`. It works without metrics meanwhile, and Prometheus shows its target as down. |
 | `webhooks_database_up` is 0 | The API cannot read the queue: the database is down or too busy. | As for `503` answers; `/ready` reports the same. |
+| Deliveries became `failed` with `connection_error` or `timeout` after a long receiver outage | They ran out of attempts, about a day with the defaults. | Fix the receiver, then replay them with `--failed-since`. They become due 10 a second, or at `--rate`. |
+| A process exits at start: `RETENTION_DAYS must be at least IDEMPOTENCY_WINDOW_DAYS` | Old deliveries would be purged, with their keys, while producers may still retry them. | Raise `RETENTION_DAYS`, or lower `IDEMPOTENCY_WINDOW_DAYS` if no producer retries that long. |
 | A delivery is `processing` for a long time | A worker is sending it, or crashed while doing so. | Wait `CLAIM_TIMEOUT_SECONDS`; another worker takes over by itself. |
 | `claim_expired` in a history | A worker crashed or froze mid-attempt. | Check that worker's health. The receiver may have a duplicate. |
 | A worker logs `unexpected error` with a traceback | A bug, or a row edited by hand. | Read the traceback. The worker carries on, and the delivery it held is sent again when its claim expires. |
@@ -1384,12 +1398,14 @@ fixed, send the failed deliveries again:
 ```bash
 uv run webhook-admin replay 4c1a7406-f4aa-4267-9eca-0d2827083bd1          # these deliveries
 uv run webhook-admin replay --failed-since 2026-11-25T20:00               # all that failed since then
-uv run webhook-admin replay --failed-since 2026-11-25T20:00 --producer carrental
+uv run webhook-admin replay --failed-since 2026-11-25T20:00 --producer carrental --rate 2
 ```
 
 ```text
-Replayed 1 delivery. Workers send each again, with up to MAX_ATTEMPTS new attempts.
+Replayed 1250 deliveries. Workers send each again, with up to MAX_ATTEMPTS new attempts.
+They become due 10 a second, in the order they were accepted: the last in 2 min.
   4c1a7406-f4aa-4267-9eca-0d2827083bd1
+  ...
 ```
 
 - **Only `failed` deliveries are replayed.** One that is delivered, still being retried or
@@ -1401,7 +1417,10 @@ Replayed 1 delivery. Workers send each again, with up to MAX_ATTEMPTS new attemp
 - **It gets `MAX_ATTEMPTS` new attempts,** with the retry waits starting again from
   `RETRY_BASE_DELAY_SECONDS`, so a receiver that is still unsteady has the whole schedule to
   recover. See [After the final state](#67-after-the-final-state).
-- **Workers send it at once:** it is due as soon as it is replayed.
+- **At most `--rate` become due each second,** 10 by default, in the order they were accepted. A
+  receiver that has just recovered is not sent the whole backlog at once, and events arrive
+  roughly in their original order. The rate spaces out when deliveries become due; few workers
+  or a slow receiver send them more slowly still. A single delivery is due at once.
 
 In the demo, a delivery the receiver rejected with `400`, then replayed:
 
@@ -1413,8 +1432,6 @@ GET /deliveries/00546942: delivered
 
 Replaying is a command, not an API endpoint, for the same reason as `create-producer`: it works
 with database access, the operator's boundary, so the API needs no administrator credential.
-Replay many deliveries at once only if the receiver can take them: they are all due at once, and
-the workers send them as fast as they can.
 
 ### Data retention
 
@@ -1434,8 +1451,10 @@ long nor waits for one. Run it once a day, from cron, a systemd timer or a Kuber
 **Choose `RETENTION_DAYS` with producers' retries in mind.** A delivery's `Idempotency-Key` is
 deleted with it. If a producer then resends the request, for example from an outbox that was stuck
 for days, the service has forgotten the key: it stores a new delivery with a new `webhook-id`, and
-the receiver cannot tell it from a new event. So keep deliveries longer than any producer may
-retry. Receivers have a matching rule: a failed delivery can be replayed until it is purged, so a
+the receiver cannot tell it from a new event. So set `IDEMPOTENCY_WINDOW_DAYS` to the longest a
+producer may retry, 7 days by default: it is the service's promise to producers. `RETENTION_DAYS`
+must be at least as long, and every process, the purge included, refuses to start otherwise.
+Receivers have a matching rule: a failed delivery can be replayed until it is purged, so a
 receiver that may get replays should remember `webhook-id`s for `RETENTION_DAYS` too.
 
 Retention is also how far back you can look: a purged delivery's history is gone, and
@@ -1447,8 +1466,11 @@ Retention is also how far back you can look: a purged delivery's history is gone
 - No rate limit per producer: a producer with a valid key can submit as fast as the database
   accepts.
 - API keys do not expire, and the service does not record when a key was last used.
-- An idempotency key lasts as long as its delivery: until the purge deletes it, if it has
-  finished.
+- An idempotency key lasts as long as its delivery, so producers must not retry later than
+  `IDEMPOTENCY_WINDOW_DAYS`.
+- Each delivery retries on its own schedule; nothing pauses the receiver as a whole. During an
+  outage every waiting delivery keeps making attempts, and a receiver that hangs, rather than
+  refusing connections, holds a worker for up to about 15 seconds per attempt.
 - Replaying and purging are commands that need database access, not API endpoints, and the
   service does not schedule the purge itself.
 - The metrics have no authentication; they rely on listening on a private address.
@@ -1485,6 +1507,7 @@ Several of these are planned for the rest of milestone 5; see
 | Fingerprint | A hash of a request's content, used to detect a key reused with different content. |
 | HMAC | A hash computed with a secret key. Only a holder of the key can compute it, so a matching HMAC proves who sent the content and that it did not change. |
 | Idempotency key | A producer-chosen name for a request, so that repeating it has no extra effect. |
+| Idempotency window | How long a producer may repeat a request and get the original back: `IDEMPOTENCY_WINDOW_DAYS`. |
 | Idle in transaction | A session that began a transaction and is not running a statement. It keeps its locks until the transaction ends. |
 | Jitter | Randomness added to retry waits so that many retries do not happen at the same moment. |
 | Keepalive | A small TCP probe sent over a silent connection to check that the other side is still there. |
@@ -1498,6 +1521,7 @@ Several of these are planned for the rest of milestone 5; see
 | Replay (of a delivery) | Sending a failed delivery again, with `webhook-admin replay`. Not the same as a producer repeating a request, which the API answers with `Idempotent-Replayed`; the metrics call that a repeat. |
 | Replay attack | Resending a captured, genuine request. A signature alone does not stop it; the age check and the `webhook-id` check do. |
 | Request ID | The ID of one request to the API, in its `X-Request-ID` header and in every log line about it. |
+| Retry window | How long after its first attempt a delivery's last one comes, if every attempt fails: about a day with the defaults. |
 | Scrape | Prometheus reading a process's `/metrics` page, every few seconds. |
 | Secret rotation | Replacing a secret without downtime, by signing with, or accepting, both the old and the new one for a while. |
 | `SKIP LOCKED` | PostgreSQL's option to pass over rows another transaction has locked, instead of waiting. |

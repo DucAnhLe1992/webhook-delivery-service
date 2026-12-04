@@ -80,7 +80,7 @@ a port of its own; the API's include the queue, read from the database.
 | Server: `server.py` | `webhook-api`: Uvicorn, with the service's logging from the first line | The app itself, in `main.py` |
 | Sender: `sender.py` | One signed HTTP attempt, classified by the status code alone; the response body is never read | Database state |
 | Signing: `signing.py` | Standard Webhooks signatures: secrets, signing, and the verification receivers do | Where the secrets come from: `WEBHOOK_SECRETS` |
-| Retry policy: `retry.py` | The delay before the next attempt | Whether to retry at all, which depends on the outcome and the attempt limit |
+| Retry policy: `retry.py` | The delay before the next attempt, and the length of the whole retry window | Whether to retry at all, which depends on the outcome and the attempt limit |
 | Domain: `domain.py` | The shared vocabulary: delivery states, attempt outcomes, error categories and the attempt result | Any behavior; it imports nothing else from the service |
 | PostgreSQL | Durable state, the queue, uniqueness, row locks, invariants enforced by constraints | Talking to receivers |
 | Receiver (external) | Checking signatures, processing events, and skipping duplicates by `webhook-id` | Retrying, which the service does |
@@ -536,7 +536,7 @@ pushing a wait past `RETRY_MAX_DELAY_SECONDS`, so the maximum really is the maxi
 turns a hopeless delivery into a visible `failed` one, and tells receivers how long they must
 remember `webhook-id`s.
 
-With the defaults (10-second base, 1-hour cap, 8 attempts), give or take 20%:
+With the defaults (10-second base, 1-hour cap, 33 attempts), give or take 20%:
 
 | Attempt | Starts after the first | Wait if it fails |
 |---|---|---|
@@ -547,7 +547,38 @@ With the defaults (10-second base, 1-hour cap, 8 attempts), give or take 20%:
 | 5 | about 2.5 min | 160 s |
 | 6 | about 5 min | 320 s |
 | 7 | about 10.5 min | 640 s |
-| 8 | about 21 min | none; the delivery becomes `failed` |
+| 8 | about 21 min | 21 min |
+| 9 | about 42.5 min | 43 min |
+| 10 | about 85 min | 1 hour, the cap |
+| 11 to 32 | one an hour | 1 hour |
+| 33 | about 24 h | none; the delivery becomes `failed` |
+
+`retry.retry_window` adds up the waits, and the worker logs the result when it starts. The random
+variation can lengthen only the short early waits, and only shorten those at the cap, so the last
+attempt comes about 20 to 25 hours after the first. Until milestone 5.3.1 the default was 8
+attempts, about 21 minutes.
+
+### Receiver outages
+
+An outage of the one receiver is what retries are for. Each delivery keeps its own schedule, and
+nothing in the service tracks the receiver's health:
+
+| Outage | What happens |
+|---|---|
+| Up to about an hour | Deliveries retry with growing waits. Once the receiver is back, each is delivered at its next attempt, within its current wait. |
+| Up to about a day | Deliveries retry hourly, and each is delivered within an hour of the receiver's return. |
+| Longer | Deliveries become `failed` after their 33rd attempt. Once the receiver is back, an operator [replays](#replay) them, 10 a second by default. |
+
+The cost is the attempts made during the outage. A receiver that refuses connections fails each
+attempt in milliseconds, but one that hangs holds a worker for up to `DELIVERY_TIMEOUT_SECONDS`
+per network step: 5 to 15 seconds an attempt with the defaults, so 240 to 720 attempts an hour
+per worker. With more deliveries due than that, attempts fall behind their schedule and
+`webhooks_queue_oldest_due_seconds` grows; more workers help. Destination-level state, a circuit
+breaker that pauses the receiver after repeated failures, probes it, and resumes everything when
+it answers, would spend no attempts during an outage and recover at once. It is also shared
+state that every worker reads and writes on every attempt. With a single receiver, the day-long
+window already prevents the harm that mattered, every delivery failing during an outage of an
+hour or two, so the breaker is left for when the service sends to several receivers.
 
 ## Bounded waits
 
@@ -747,12 +778,18 @@ and optionally by producer, in one statement:
 
 ```sql
 UPDATE deliveries
-SET status = 'pending', next_attempt_at = now(), attempt_base = attempt_count, updated_at = now()
-WHERE status = 'failed'
-  AND id IN (:ids)                    -- if IDs are given
-  AND updated_at >= :failed_since     -- if a time is given
-  AND producer_id = :producer_id      -- if a producer is given
-RETURNING id;
+SET status = 'pending', attempt_base = attempt_count, updated_at = now(),
+    next_attempt_at = now() + chosen.place * :spacing   -- 1 second / --rate
+FROM (
+    SELECT id, row_number() OVER (ORDER BY created_at, id) - 1 AS place
+    FROM deliveries
+    WHERE status = 'failed'
+      AND id IN (:ids)                    -- if IDs are given
+      AND updated_at >= :failed_since     -- if a time is given
+      AND producer_id = :producer_id      -- if a producer is given
+) AS chosen
+WHERE deliveries.id = chosen.id AND deliveries.status = 'failed'
+RETURNING deliveries.id, chosen.place;
 ```
 
 - **Only failed deliveries.** A `pending` or `processing` delivery is already being sent, so a
@@ -764,6 +801,13 @@ RETURNING id;
   unique per delivery, so reusing one would break every claim. `attempt_base` records the
   attempts made before the replay, and the attempt limit, in the claim and the record step, and
   the retry delay count from it.
+- **At a rate, in the order they were accepted.** Deliveries replayed all at once would all be due
+  at the same moment, and the workers would send a receiver that has just recovered the whole
+  backlog as fast as they can. Instead the n-th becomes due n ÷ `--rate` seconds after the
+  replay, 10 a second by default, in `created_at` order, so events also arrive roughly as they
+  were accepted. The subquery cannot lock its rows, because PostgreSQL does not allow
+  `FOR UPDATE` with a window function, so the `UPDATE` checks the status again on each row it
+  locks: a delivery another replay took in the meantime is skipped.
 - **Safe beside the purge.** The `UPDATE` locks its rows, which the purge skips. Once the replay
   commits they are `pending`, and the purge never deletes those.
 - **A command, not an endpoint,** like `create-producer`: database access is the operator's
@@ -799,6 +843,13 @@ COMMIT;  -- and again, until a batch deletes fewer than 1000
   receiver can recognize as a copy. Retention must outlast every producer's retries, and receivers
   that may get replays must remember IDs for as long as retention. Each layer that drops duplicates
   must remember longer than the layer before it may resend.
+- **The idempotency window is checked, not only documented.** `IDEMPOTENCY_WINDOW_DAYS` states
+  how long producers may retry, 7 days by default, and the settings refuse a `RETENTION_DAYS`
+  shorter than it. Every process reads the settings at startup, the purge included, so a
+  retention that would purge keys too early stops everything before it can delete anything.
+  Keeping keys in a table of their own would separate the two periods, at the cost of a second
+  write for every submission. That pays off only if event data must be deleted sooner than
+  producers may retry, for privacy for example.
 - **A scheduled command rather than a thread in the worker:** it runs once and exits, its output
   and exit status say what it did, and the worker loop stays simple.
 
@@ -932,12 +983,13 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
    `webhook-id`, so receivers can drop duplicates. A delivery that runs out of attempts ends as
    `failed`, visibly, rather than being retried forever.
 3. **Idempotent submission.** Repeating a request with the same `Idempotency-Key` returns the
-   original delivery, even when the repeats arrive at the same moment.
+   original delivery, even when the repeats arrive at the same moment, for at least
+   `IDEMPOTENCY_WINDOW_DAYS`.
 4. **Crash recovery.** A delivery claimed by a worker that dies is retried after
    `CLAIM_TIMEOUT_SECONDS`. Once another worker has taken the delivery over, the old worker cannot
    change anything in the database. It cannot recall a request it already sent, though.
 5. **Bounded retries.** At most `MAX_ATTEMPTS` attempts, with growing, randomized delays that never
-   exceed `RETRY_MAX_DELAY_SECONDS`.
+   exceed `RETRY_MAX_DELAY_SECONDS`. With the defaults, retries go on for about a day.
 6. **No ordering guarantee.** A retried event can arrive after a newer one.
 7. **Untrusted answers stay harmless.** The worker reads only the receiver's status code, and no
    answer can make it read a body, run out of memory or stop.
@@ -967,7 +1019,8 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | The database's schema is behind the code | `/ready` answers `503` with the reason; a worker that starts exits, naming the revision it needs | Run the migrations. |
 | The database is down when a worker starts | The worker waits, logging each try | It starts working once the database is back. |
 | A client reads its response slowly | The request's session has already ended | Nothing waits for that client. |
-| Receiver down, 5xx, 408, 429 or timeout | Retried with growing delays, up to `MAX_ATTEMPTS` | Then `failed`, which is visible. |
+| Receiver down, 5xx, 408, 429 or timeout | Retried with growing delays, then hourly, for about a day | Delivered at its next attempt once the receiver answers; after about a day, `failed`, which is visible and can be replayed. |
+| Receiver hangs instead of refusing connections | Each attempt holds a worker for up to about 15 s | Attempts fall behind their schedule if more are due than the workers can make; add workers. |
 | Receiver answers another 4xx or a 3xx | `failed` immediately | Visible as `permanent_failure`. |
 | Receiver sends a large, slow or corrupt response body | The body is never read | The attempt is classified by its status code. |
 | Receiver sends its status line a few bytes at a time | The attempt can outlast its claim | Another worker sends the delivery again, and the late result is discarded. A duplicate, never a corrupted state. |
@@ -994,8 +1047,9 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | Every worker is stopped | The API's metrics still report the queue, from the database | `webhooks_queue_oldest_due_seconds` grows, and the alert on it fires. |
 | Prometheus is down, or a metrics port is taken | Delivery goes on; a process whose port is taken logs a warning and runs without metrics | Gaps in the metrics, and `up` is 0 for that target. |
 | The database is down for minutes | The worker logs the first error, a reminder each minute and the recovery | A readable log, with every error counted in `webhooks_worker_errors_total`. |
-| Deliveries failed while the receiver was broken | An operator fixes it and replays them | They are delivered with their original `webhook-id`s and a new set of attempts. |
-| A producer retries a request after its delivery was purged | The key is unknown again, so a new delivery is stored | A copy that the receiver cannot recognize. `RETENTION_DAYS` must outlast producers' retries. |
+| Deliveries failed while the receiver was broken | An operator fixes it and replays them, 10 a second by default | They are delivered with their original `webhook-id`s and a new set of attempts, roughly in the order they were accepted. |
+| A producer retries a request after its delivery was purged | The key is unknown again, so a new delivery is stored | A copy that the receiver cannot recognize. It cannot happen within `IDEMPOTENCY_WINDOW_DAYS`, because retention may not be shorter. |
+| `RETENTION_DAYS` is set below `IDEMPOTENCY_WINDOW_DAYS` | Every process, the purge included, refuses to start | No key is purged while producers may still retry with it. |
 | A replay and a purge run at the same time | The purge skips the rows the replay holds | The replayed deliveries are `pending` afterwards, and are kept. |
 
 ## Design decisions
@@ -1058,6 +1112,10 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | Replay only failed deliveries | Any delivery | A pending or processing delivery is already being sent, and resending a delivered one would be a different feature. |
 | Purge in batches with `SKIP LOCKED` | One `DELETE` | Short transactions and few locks at a time, and no waiting for a replay. |
 | Purge as a scheduled command | A thread in the worker | It runs once and exits, with output and an exit status, and the worker stays simple. |
+| Retry for about a day by default | 8 attempts, about 21 minutes | An outage of an hour no longer fails every delivery. Webhook providers retry for about a day (Svix) to three days (Stripe). The cost: receivers remember IDs longer, and wait up to an hour for each delivery once they are back. |
+| A schedule per delivery | A circuit breaker for the receiver | No state that every worker must update on every attempt. With one receiver, the long window prevents the real harm; a breaker would save attempts and recover faster, and is the next step with several receivers. |
+| Replays due at a rate, in the order accepted | All due at once | A receiver that has just recovered gets the backlog gradually, and events arrive roughly in order. |
+| An idempotency window that retention may not undercut | Keys in a table of their own | One retention rule, checked at startup, and one write per submission. A table of keys pays off only if event data must be deleted before producers stop retrying. |
 | No distributed tracing | OpenTelemetry | Two IDs connect the API and the worker. A trace across the queue would need its context stored in each row; a candidate for later. |
 | One configured destination | Destinations chosen by producers | Avoids server-side request forgery. Arbitrary destinations need URL validation, redirect rules and per-destination credentials. |
 | Synchronous code | `async` throughout | Simpler to reason about and test. Throughput comes from running more workers. |
@@ -1105,59 +1163,58 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   error in the worker loop.
 - **A concurrency test** runs four worker threads against thirty deliveries with futures, so an
   error or a hang in any thread fails the test, and checks that no delivery was claimed twice.
-- **Mutation checks** were done by hand: each safeguard was removed in turn (the commit before
-  `202`, the `503` handlers, the due-time filter, `SKIP LOCKED`, the claim token check,
-  `FOR UPDATE` on the record step, claim expiry, `ON CONFLICT`, the fingerprint check, both
-  attempt limits, the retry cap, reading only the status code, and the worker's error handling),
-  and each removal made a specific test fail. Milestone 5.1 added sixteen more: the key check, the
-  revocation check, hashing, both producer filters, the signed timestamp, the age check, checking
-  only the first signature, signing other bytes than those sent, sending no signature, the
-  producer's name, the startup check, secrets in errors, the body limit, and counting a chunked
-  body. Milestone 5.2 added sixteen more: each of the four database limits, the error
-  classification both ways, the session's scope, readiness without the schema check and when
-  storage is down, an exact-match schema check, a stale required revision, the worker's startup
-  check, its waiting for the database and its error logging, the migration lock timeout, and the
-  settings rule. Milestone 5.3 added thirty more: the replay budget in the claim, in the record
-  step and in the retry delay; resetting it; replaying only failed deliveries; the time and
-  producer filters; the purge's status filter, its age cutoff, its batching and `SKIP LOCKED`; the
-  queue's due count; the request-ID check; probes at `DEBUG`; metrics on the API's port; the
-  middleware's order; the collector's error handling; telling stored from repeated submissions;
-  the outage log's throttling and its recovery line; reporting both kinds of expired claim;
-  counting a discarded result, and not counting it twice; the latency histogram; reading a time
-  without a zone as local time; the replay command's exit status; surviving a taken port; the JSON
-  fields; and the counters created at start.
+- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 79 safeguards in turn,
+  from the commit before `202` to the replay's rate, runs the tests that must catch it, and puts
+  the code back. Every removal makes a specific test fail. A removal whose code is no longer found
+  is reported too, so the list cannot go stale unnoticed. The checks were first done by hand, in
+  milestones 4.1 to 5.3; 5.3.1 made them a script anyone can run, locally or from a manual
+  GitHub workflow.
 - **Observability tests** read the JSON log lines and the metrics' values before and after an
   action, because the metrics are global to the test process: a request's fields and request ID,
   that no line holds an API key or event data, counts by route template, the queue read from real
   rows and from an unreachable database, each attempt counted once, and the outage log over a
   simulated clock.
-- **Prometheus** was run outside the suite, scraping a live API and worker: every query and alert
-  rule in the user manual was evaluated against it, and `promtool` accepts the rules.
-- **Interoperability** was checked outside the suite: the specification's Python and JavaScript
-  libraries, and the TypeScript and Python examples in the user manual, accept the service's
-  webhooks and refuse tampered ones.
-- **Failure probes** were run outside the suite, against a throwaway PostgreSQL container: a
-  stopped, a paused and a disconnected database, with a real API and worker, or with a client in
-  a container on the same network. Their results are in [Bounded waits](#bounded-waits).
+- **Alert rules** have unit tests: `promtool` replays metric series through
+  `deploy/prometheus/alerts.yml`, minute by minute, and checks which alerts fire, in CI. In
+  milestone 5.3 the rules and the manual's queries were also evaluated by a real Prometheus
+  scraping a live API and worker.
+- **Interoperability** is tested with the official Standard Webhooks libraries: the Python one in
+  the test suite, the JavaScript one in a CI job (`dev/interop`). Both accept the requests
+  `send_webhook` makes, during a secret rotation too, and refuse changed, re-signed and
+  ten-minute-old copies. The TypeScript and Python examples in the user manual were checked the
+  same way, by hand, in 5.1.
+- **Failure probes**: `dev/probes/dead_connections.py` runs PostgreSQL and `psql` clients in
+  containers, with the service's TCP settings and with libpq's defaults, then cuts the network,
+  and freezes the database, while a query runs. With the service's settings the query fails about
+  26 seconds after the cut; with the defaults it is still waiting a minute later; and a frozen
+  database holds it for the whole freeze. The stopped-database probe of 5.2 was run by hand; the
+  results are in [Bounded waits](#bounded-waits).
 - **A demo**, `dev/demo.py`, runs the real processes, kills a real worker, freezes a
   transaction, and replays a rejected delivery while reading the metrics. It is a demonstration
   rather than a CI test, because it depends on timing.
 - **CI** (GitHub Actions) runs Ruff, the format check, `alembic upgrade head`, `alembic check`
-  and the whole test suite against a PostgreSQL service container.
+  and the whole test suite against a PostgreSQL service container, then the alert-rule tests and
+  the JavaScript interoperability check. The mutation script runs from a manual workflow, because
+  it takes about ten minutes.
 
 ## Limitations and future work
 
 Planned for the rest of milestone 5:
 
-- **5.4, deployment:** a container image with API and worker entry points, migrations as a
-  deploy step that is retried when it gives up on a lock, a shutdown grace period longer than an
-  attempt, a limit on concurrent requests at the server, backups, a runbook, static type checking
-  in CI, and Prometheus with the alert rules and a scheduled purge in the deployment.
+- **5.4, deployment** to Render's and Neon's free plans: a container image running the API and
+  a worker together, and a demo receiver; Neon's direct connection, with a startup check that the
+  database limits really apply; migrations run by CI before Render deploys; a shutdown grace
+  period longer than an attempt; a limit on concurrent requests; a Compose file with Prometheus;
+  a runbook; and actions pinned by SHA, type checking and a dependency audit in CI. See
+  [the plan](docs/MILESTONES.md#the-rest-of-milestone-5-planned).
 
 Known gaps:
 
-- An idempotency key lasts as long as its delivery, so `RETENTION_DAYS` must outlast producers'
-  retries; nothing checks that it does.
+- An idempotency key lasts as long as its delivery. Retention may not undercut
+  `IDEMPOTENCY_WINDOW_DAYS`, but nothing stops a producer from retrying later than the window.
+- No destination-level state: during a receiver outage every delivery keeps its own schedule,
+  and a receiver that hangs holds a worker for up to about 15 seconds per attempt. See
+  [Receiver outages](#receiver-outages).
 - The service does not schedule the purge; a scheduler must run `webhook-admin purge`.
 - The metrics ports have no authentication, and a failure between a worker's start and its first
   scrape is in the first sample, so `increase()` misses it.

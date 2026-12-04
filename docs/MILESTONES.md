@@ -1,9 +1,10 @@
 # How it was built
 
-The service was built in four milestones, tightened in a pass called 4.1 after an external
-review, then opened to several producers safely in 5.1, given a limit on every wait in 5.2, and
-made observable and repairable in 5.3, the first three parts of milestone 5. Each milestone added a single guarantee, then ended with three experiments that broke the system on
-purpose. Each experiment's result explains why the next milestone was needed. This
+The service was built in four milestones, tightened in a pass called 4.1 after an external review,
+then opened to several producers safely in 5.1, given a limit on every wait in 5.2, and made
+observable and repairable in 5.3, the first three parts of milestone 5. A second external review led
+to 5.3.1. Each milestone added a single guarantee, then ended with three experiments that broke the
+system on purpose. Each experiment's result explains why the next milestone was needed. This
 document records the steps, the questions and the answers.
 
 For how the finished service works, see the [user manual](USER_MANUAL.md) and
@@ -19,6 +20,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [5.1. Trust](#milestone-51-trust) | `milestone-5.1` | Producers with hashed API keys, deliveries and idempotency keys scoped per producer, a body-size limit, signed webhooks with secret rotation, settings that never print secrets, 27 more tests | Only registered producers get in, each sees only its own deliveries, and a receiver can tell a genuine webhook from a forged, changed or replayed one | A signature covers only what it signs, so the ID, the timestamp and the producer's name must be inside it |
 | [5.2. Bounded waits](#milestone-52-bounded-waits) | `milestone-5.2` | Limits on every database wait, migrations that give up on a lock, sessions that close before the response, TCP keepalives, `/ready` next to `/health`, a worker that waits for the database and checks its schema, 18 more tests | A stuck lock, a slow statement or a dead network gives a quick error that is retried, never a hang, and an outage makes the API unready rather than dead | A database that freezes while its network keeps answering still holds up queries already sent to it |
 | [5.3. Observability and operations](#milestone-53-observability-and-operations) | `milestone-5.3` | JSON logs with request and delivery IDs, Prometheus metrics on ports of their own with the queue read from the database, alert rules, `webhook-admin replay` and `purge`, 33 more tests | Operators see whether anything is late and why, can follow any event, and repair failures without hand-written SQL | Every layer that drops duplicates must remember longer than the layer before it may resend |
+| [5.3.1. Review fixes](#milestone-531-review-fixes) | `milestone-5.3.1` | About a day of retries by default, replays at a rate, an idempotency window that retention may not undercut, scripts that rerun the mutation, signature, alert-rule and dead-connection checks, 17 more tests | A receiver can be down for hours without a delivery failing, a replay cannot flood a receiver that has just recovered, and a reader can rerun every check the documents describe | A test that could never fail, and a pooler that would silently drop the database limits |
 
 ## Milestone 1: send it now
 
@@ -805,6 +807,138 @@ counters that exist before their first event. The commands that repair things ke
 guarantees as the rest: a replay keeps the identity the receiver checks, and a purge must not
 forget what a producer may still repeat.
 
+## Milestone 5.3.1: review fixes
+
+**Goal.** Answer a second external review. Decide what a receiver outage does, keep a replay from
+flooding a receiver that has just recovered, turn the warning about purged idempotency keys into
+a rule the service enforces, and let any reader rerun the checks these documents describe.
+
+**Why.** The review read the code at milestone 5.3 and found:
+
+- With 8 attempts, a delivery gave up about 21 minutes after its first. A receiver down for an
+  hour turned every delivery into `failed`, waiting for an operator.
+- A replay made every chosen delivery due at once, so the workers sent a receiver that had just
+  recovered its whole backlog as fast as they could.
+- Purging a delivery frees its `Idempotency-Key`, and only a sentence in the manual kept
+  retention longer than producers' retries.
+- A reader could not check several claims: the mutation counts, the alert rules evaluated by
+  Prometheus, the signatures accepted by the official libraries, and the 25 seconds it takes to
+  notice a dead network.
+- CI pinned one action by SHA and another by tag, with no type checker or dependency audit. That
+  is left to 5.4, which changes CI anyway.
+
+**What was built.**
+
+- `MAX_ATTEMPTS` defaults to 33: ten attempts in the first 85 minutes, then one an hour, the last
+  about a day after the first. `retry.retry_window` adds up the waits, and the worker logs the
+  window when it starts.
+- The outage behavior, decided and written down: a schedule per delivery, no circuit breaker, and
+  what that costs. See [Receiver outages](../ARCHITECTURE.md#receiver-outages).
+- `webhook-admin replay --rate N`: replayed deliveries become due one after another, N a second
+  (10 by default), in the order they were accepted.
+- `IDEMPOTENCY_WINDOW_DAYS`, 7 days by default: how long producers may retry. Every process
+  refuses to start with a `RETENTION_DAYS` shorter than it.
+- `dev/mutations.py`: 79 safeguard removals, from milestone 4.1 to this one, each with the tests
+  that must catch it. Those of 4.1 to 5.2 were rebuilt from the descriptions in these documents.
+  A manual GitHub workflow runs them.
+- Interoperability tests with the official Standard Webhooks libraries: the Python one in the test
+  suite, the JavaScript one in a CI job.
+- The alert rules moved to `deploy/prometheus/alerts.yml`, with `promtool` unit tests that run in
+  CI.
+- `dev/probes/dead_connections.py`: the network cut of 5.2, and a frozen database, as a script.
+- A short note in the README on how the project was built.
+- 17 more tests, 148 in all, and every one of the 79 mutations caught.
+
+**Found while building.**
+
+| Finding | What changed |
+|---|---|
+| Rebuilt as a script, the mutation "count a chunked body one chunk at a time" passed every test. Starlette's `TestClient` reads a streamed request body whole and hands the app one message, so the test that sent 4 KB chunks never sent the app a chunk. The hand check of 5.1 must have broken the counting more crudely. | A unit test feeds the body-size middleware many small messages, as a server passes on a chunked request. |
+| While checking Neon for 5.4: a pooler in transaction mode does not pass the database limits through. A real PgBouncer 1.26 refused the connection, `unsupported startup parameter in options: statement_timeout`; told to ignore the parameter, it connected with every limit at 0, which means no limit, and nothing showed it. | 5.4 connects to Neon directly, and checks at startup that the limits apply. |
+| PostgreSQL does not allow `FOR UPDATE` together with the window function that numbers the replayed deliveries. | The `UPDATE` checks the status again on each row it locks, so a delivery another replay took in the meantime is skipped. |
+| The jitter can lengthen only the short early waits, and only shorten those at the cap: the real window is 19.5 to 24.7 hours, against 24.4 nominal. | The documents say "about 20 to 25 hours". |
+| Svix retries for about a day, Stripe for up to three days. | The new default, about a day. |
+
+**Decided against.**
+
+- **A circuit breaker for the receiver.** It would save the attempts made during an outage and
+  resume at once when the receiver answers, but every worker would read and write the shared
+  breaker state on every attempt, and a wrong state would stop all delivery. With one receiver,
+  the day-long window already prevents the harm that mattered. See experiment 1.
+- **A retry window in hours instead of an attempt count.** The count also bounds a delivery that
+  crashes every worker that sends it. The window is derived from the settings and logged instead.
+- **Idempotency keys in a table of their own.** See [Retention](../ARCHITECTURE.md#retention).
+- **A mutation-testing tool such as mutmut.** It generates thousands of mutants, most of them
+  trivial. The named list checks exactly the safeguards these documents promise.
+- **The dead-connection probe in CI.** It needs Docker networking and minute-long waits, which
+  would make CI slow and flaky. It stays a script.
+- **Rewriting the commit history.** The co-author lines stay, and the README says how the project
+  was built.
+
+**Experiments.**
+
+1. **Outlast the old window.** Start the receiver, the API and a worker with
+   `RETRY_BASE_DELAY_SECONDS=1 RETRY_MAX_DELAY_SECONDS=10 MAX_ATTEMPTS=12`, a day squeezed into
+   about a minute and a half: the worker says it retries each delivery for about 1 min. Stop the
+   receiver, submit an event, and start the receiver again after 40 seconds. The delivery is
+   delivered at its next attempt, within 10 seconds. *Why give each delivery its own schedule,
+   instead of pausing the whole receiver when it fails?*
+
+   Because the schedule per delivery needs nothing shared. Each attempt reads one row, sends, and
+   writes the same row; workers never coordinate, and a bug in one delivery's schedule cannot
+   stop another. A circuit breaker is shared state: after so many failures, mark the receiver
+   down; while it is down, claim nothing; now and then, let one attempt through as a probe; when
+   that succeeds, resume. Every worker would read the breaker before each claim and update it
+   after each attempt, the same row from every worker, and its edge cases are where the bugs
+   live: two workers probing at once, a probe that hangs, a breaker that never closes because the
+   probe went to the one broken endpoint. In exchange it saves the attempts made during an outage,
+   and recovers at once, instead of within an hour. Those are real savings when attempts are
+   expensive: a receiver that hangs holds a worker 5 to 15 seconds an attempt, so one worker makes
+   at most 240 to 720 an hour, and a large backlog falls behind schedule. With one receiver and
+   modest traffic, the damage that mattered was simpler: every delivery failing during an
+   outage of an hour or two. A long enough window prevents that with no new moving parts. The
+   breaker is the right tool once there are several receivers, where one receiver's outage must
+   not slow the deliveries to all the others.
+
+2. **Replay a backlog at a rate.** Switch the test receiver to reject (`curl -X PUT
+   localhost:9000/mode/reject`), submit 20 events, and wait until they are `failed`. Switch it
+   back to ok, then run `uv run webhook-admin replay --failed-since <a minute ago> --rate 2` and
+   watch the receiver's log: the events arrive about two a second, in the order they were
+   submitted. Do it again with `--rate 1000`. *Why replay at a rate, and why in the order the
+   events were accepted?*
+
+   A receiver that has just recovered is at its weakest: cold caches, a database still catching
+   up, maybe its own backlog. Ordinary retries reach it spread out, because the jitter scatters
+   them. A replay is synchronized by construction: one command makes every chosen delivery due at
+   the same instant. With several workers, the receiver gets as many requests at once as there
+   are workers, back to back, until the backlog is gone, which can knock it over again: a
+   thundering herd that the operator caused. A rate turns the burst into a stream at a pace the
+   operator chooses. It is computed in the database, in the same statement that replays them, so
+   it holds whichever worker sends each delivery. The order costs nothing and helps: the service
+   promises no order, but a receiver that shows events in the order they arrive will now show them
+   roughly as they happened, instead of in whatever order the failures were found.
+
+3. **Try to purge keys too early.** Run `RETENTION_DAYS=3 uv run webhook-admin purge --dry-run`.
+   It refuses: `RETENTION_DAYS must be at least IDEMPOTENCY_WINDOW_DAYS`. Start a worker with the
+   same setting: it refuses too. *Why refuse to start, instead of warning, and why in every
+   process?*
+
+   Because the mistake would be irreversible and silent. A purge with too short a retention
+   deletes keys that producers may still retry with; the next retry is stored as a new event and
+   sent with a new `webhook-id`, and no receiver can tell it is a copy. Nothing fails; a customer
+   simply gets a second confirmation, days later. A warning in a log would be read, if ever,
+   after the purge had run. A setting that cannot be valid should stop the process before it does
+   anything, as the lock timeout rule of 5.2 does. Checking it in every process means a
+   misconfigured deployment fails when it starts, while someone is watching the deploy, rather
+   than at three in the morning in a scheduled purge. The window itself is a promise to
+   producers, like Stripe's 24-hour idempotency keys: the service remembers a key at least this
+   long, and a producer must not retry later.
+
+**Lesson.** A claim is only as good as a reader's ability to check it. Turning the hand checks
+into scripts found a test that could never fail, which rereading had not. And a default is a
+decision: 21 minutes of retries was what the formula happened to give, not a choice. Now the
+window is chosen, written down, logged at startup, and its cost is measured.
+
 ## Three hops, three identifiers
 
 An event crosses three hops, and each one can repeat. Each hop has its own identifier that makes
@@ -837,12 +971,32 @@ may resend, replays included. A replay is the service resending on purpose, and 
 ## The rest of milestone 5 (planned)
 
 Milestone 5 prepares the service to run for real. Trust came first, in 5.1, bounded waits in 5.2,
-and observability and operations in 5.3. One part remains:
+and observability and operations in 5.3, with the review fixes of 5.3.1. One part remains:
 
-- **5.4, deployment.** A container image with API and worker entry points, migrations as a deploy
-  step that is retried when it gives up on a lock, a shutdown grace period longer than an attempt,
-  a limit on concurrent requests at the server, backups, a runbook, static type checking in CI,
-  and Prometheus with the alert rules and a scheduled purge as part of the deployment.
+**5.4, deployment, on free plans.** Render runs two web services: one with the API and a worker
+in the same container, and one with the demo receiver. Neon holds the database. Four facts,
+checked against the providers' documentation in December 2026, shape the plan:
+
+- **Render's free plan has web services only.** They sleep after 15 minutes without a request,
+  and take about a minute to wake. Background workers, cron jobs and pre-deploy commands need a
+  paid plan. So the worker shares the API's container and sleeps with it: anything due while it
+  sleeps is sent when the next request wakes it. Migrations run in CI, before Render deploys,
+  with Render set to deploy only after CI passes.
+- **Neon's free plan gives 100 compute-hours a month,** about 400 hours of its smallest size, and
+  suspends the database after 5 minutes without queries. A worker polling every second keeps it
+  awake. Sleeping with the API keeps it within the allowance; an always-on worker would need a
+  paid plan, about 20 dollars a month.
+- **Neon's pooled connection string goes through PgBouncer,** which refuses the database limits
+  or silently drops them (see [5.3.1](#milestone-531-review-fixes)). The service uses the direct
+  connection string, and checks at startup that the limits apply.
+- **Render's health check is liveness and readiness at once:** after 15 seconds of failures it
+  stops sending traffic, and after 60 it restarts the instance. It uses `/health`, so a database
+  outage does not restart the API, as 5.2 decided.
+
+Also: a Dockerfile; a Compose file with the database, migrations, API, worker, receiver and, in a
+profile, Prometheus with the alert rules; a shutdown grace period longer than an attempt; a limit
+on concurrent requests; a runbook; actions pinned by SHA, type checking and a dependency audit in
+CI; and a shorter README.
 
 After that, CarRental can publish its booking events through a transactional outbox, as described
 in the [user manual](USER_MANUAL.md#recommended-integration-the-transactional-outbox).

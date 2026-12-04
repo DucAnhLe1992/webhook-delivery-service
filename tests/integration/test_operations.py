@@ -104,6 +104,44 @@ def test_replay_chooses_failed_deliveries_by_id_or_by_failure_time_and_producer(
     }
 
 
+def test_replayed_deliveries_become_due_one_after_another_in_the_order_they_were_accepted(
+    client, db
+):
+    failed = [finish(client, db, REJECTED) for _ in range(5)]
+    # The last one submitted here was accepted first, so the order can only come from created_at.
+    for minutes, delivery_id in enumerate(failed):
+        age(db, delivery_id, updated=timedelta(minutes=1), created=timedelta(minutes=60 + minutes))
+    in_acceptance_order = list(reversed(failed))
+
+    with Session(db) as session:
+        replayed = delivery_service.replay_failed(
+            session, failed_since=datetime.now(UTC) - timedelta(hours=1), per_second=2
+        )
+
+    assert [str(delivery_id) for delivery_id in replayed] == in_acceptance_order
+    with db.connect() as connection:
+        due = dict(
+            connection.execute(text("SELECT id::text, next_attempt_at FROM deliveries")).all()
+        )
+        now = connection.scalar(text("SELECT now()"))
+    first = due[in_acceptance_order[0]]
+    assert first <= now
+    assert [(due[d] - first).total_seconds() for d in in_acceptance_order] == [0, 0.5, 1, 1.5, 2]
+
+
+def test_the_replay_command_says_when_the_last_delivery_becomes_due(client, db, capsys):
+    failed = [finish(client, db, REJECTED) for _ in range(5)]
+
+    assert admin.main(["replay", *failed, "--rate", "4"], engine=db) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:2] == [
+        "Replayed 5 deliveries. Workers send each again, with up to MAX_ATTEMPTS new attempts.",
+        "They become due 4 a second, in the order they were accepted: the last in 1 s.",
+    ]
+    assert sorted(line.strip() for line in lines[2:]) == sorted(failed)
+
+
 def test_the_replay_command_names_what_it_replayed_and_what_it_did_not(client, db, capsys):
     failed = finish(client, db, REJECTED)
     delivered = finish(client, db, DELIVERED)

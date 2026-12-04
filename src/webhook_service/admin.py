@@ -7,7 +7,8 @@
     uv run webhook-admin new-webhook-secret           print a secret for WEBHOOK_SECRETS
     uv run webhook-admin replay <delivery id> ...     send failed deliveries again
     uv run webhook-admin replay --failed-since 2026-11-25T20:00
-                                                      ...every delivery that failed since then
+                                                      ...every delivery that failed since then,
+                                                      10 a second (--rate to change it)
     uv run webhook-admin purge [--dry-run]            delete deliveries older than RETENTION_DAYS
 
 It works on the database directly, as the migrations do, so it needs DATABASE_URL but not the
@@ -25,6 +26,7 @@ from sqlalchemy.orm import Session
 
 from webhook_service.config import get_settings
 from webhook_service.db import get_engine
+from webhook_service.retry import describe_duration
 from webhook_service.services import delivery_service, producer_service
 from webhook_service.signing import new_secret
 
@@ -38,6 +40,16 @@ def moment(value: str) -> datetime:
             f"{value!r} is not a time such as 2026-11-25T20:00 or 2026-11-25T20:00+00:00"
         ) from None
     return parsed if parsed.tzinfo else parsed.astimezone()
+
+
+def positive_rate(value: str) -> float:
+    try:
+        rate = float(value)
+    except ValueError:
+        rate = 0.0
+    if not rate > 0:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a number of deliveries per second")
+    return rate
 
 
 def deliveries(count: int) -> str:
@@ -72,6 +84,13 @@ def main(argv: Sequence[str] | None = None, engine: Engine | None = None) -> int
         help="every delivery that failed since this time, such as 2026-11-25T20:00 (local time)",
     )
     replay.add_argument("--producer", help="only this producer's deliveries")
+    replay.add_argument(
+        "--rate",
+        type=positive_rate,
+        default=10.0,
+        help="at most this many become due each second, in the order they were accepted, so a "
+        "receiver that has just recovered is not sent all of them at once (default: 10)",
+    )
     purge = commands.add_parser(
         "purge", help="delete deliveries that finished more than RETENTION_DAYS ago"
     )
@@ -114,12 +133,20 @@ def replay_failed(session: Session, args: argparse.Namespace) -> int:
         delivery_ids=args.delivery_ids,
         failed_since=args.failed_since,
         producer_id=producer_id,
+        per_second=args.rate,
     )
     if replayed:
         print(
             f"Replayed {deliveries(len(replayed))}. Workers send each again, with up to "
             "MAX_ATTEMPTS new attempts."
         )
+        if len(replayed) > 1:
+            last = timedelta(seconds=(len(replayed) - 1) / args.rate)
+            when = "within a second" if last < timedelta(seconds=1) else describe_duration(last)
+            print(
+                f"They become due {args.rate:g} a second, in the order they were accepted: "
+                f"the last in {when}."
+            )
     else:
         print("Replayed nothing: no failed delivery matched.")
     for delivery_id in replayed:

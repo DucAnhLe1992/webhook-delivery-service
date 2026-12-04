@@ -231,34 +231,49 @@ def replay_failed(
     delivery_ids: Collection[uuid.UUID] = (),
     failed_since: datetime | None = None,
     producer_id: uuid.UUID | None = None,
+    per_second: float | None = None,
 ) -> list[uuid.UUID]:
-    """Queue failed deliveries again, and return the IDs of those that were.
+    """Queue failed deliveries again, and return the IDs of those that were, in the order due.
 
     Choose them by ID, or by when they failed. Each gets MAX_ATTEMPTS attempts again, so a
     receiver that is still unsteady after an outage has the whole retry schedule to recover.
     It keeps its webhook-id and its history; the new attempts are numbered on from the old.
     Deliveries that are not failed are left alone.
+
+    With per_second, they become due one after another, in the order they were accepted, at
+    most that many each second, so a receiver that has just recovered is not sent all of them
+    at once. Without it, all are due at once.
     """
     if not delivery_ids and failed_since is None:
         raise ValueError("choose deliveries by ID or by when they failed")
-    statement = update(Delivery).where(Delivery.status == DeliveryStatus.FAILED)
+    chosen = select(
+        Delivery.id,
+        (func.row_number().over(order_by=(Delivery.created_at, Delivery.id)) - 1).label("place"),
+    ).where(Delivery.status == DeliveryStatus.FAILED)
     if delivery_ids:
-        statement = statement.where(Delivery.id.in_(delivery_ids))
+        chosen = chosen.where(Delivery.id.in_(delivery_ids))
     if failed_since is not None:
-        statement = statement.where(Delivery.updated_at >= failed_since)
+        chosen = chosen.where(Delivery.updated_at >= failed_since)
     if producer_id is not None:
-        statement = statement.where(Delivery.producer_id == producer_id)
-    replayed = session.scalars(
-        statement.values(
+        chosen = chosen.where(Delivery.producer_id == producer_id)
+    chosen = chosen.subquery()
+    due = func.now()
+    if per_second is not None:
+        due = due + chosen.c.place * timedelta(seconds=1 / per_second)
+    replayed = session.execute(
+        update(Delivery)
+        # Checked again on the locked row, in case another replay got there first.
+        .where(Delivery.id == chosen.c.id, Delivery.status == DeliveryStatus.FAILED)
+        .values(
             status=DeliveryStatus.PENDING,
-            next_attempt_at=func.now(),
+            next_attempt_at=due,
             attempt_base=Delivery.attempt_count,
         )
-        .returning(Delivery.id)
+        .returning(Delivery.id, chosen.c.place)
         .execution_options(synchronize_session=False)
     ).all()
     session.commit()
-    return list(replayed)
+    return [delivery_id for delivery_id, _ in sorted(replayed, key=lambda row: row.place)]
 
 
 def finished_before(older_than: timedelta):

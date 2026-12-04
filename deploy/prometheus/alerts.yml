@@ -1,0 +1,45 @@
+groups:
+  - name: webhook-delivery
+    rules:
+      - alert: WebhookDeliveriesWaiting
+        expr: max(webhooks_queue_oldest_due_seconds) > 300
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "A due delivery has waited {{ $value | humanizeDuration }} for a worker."
+      - alert: WebhookDatabaseUnreadable
+        expr: webhooks_database_up == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.instance }} cannot read the queue from the database."
+      - alert: WebhookTargetDown
+        expr: up{job=~"webhook-api|webhook-worker"} == 0
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}."
+      - alert: WebhookAttemptsFailing
+        expr: |
+          sum(rate(webhooks_attempts_total{outcome!="delivered"}[10m]))
+            / sum(rate(webhooks_attempts_total[10m])) > 0.5
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Most attempts fail: is the receiver down or refusing webhooks?"
+      - alert: WebhookDeliveriesFailed
+        expr: sum(increase(webhooks_deliveries_finished_total{status="failed"}[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Deliveries failed in the last hour. Find out why, then replay them."
+      - alert: WebhookWorkerBug
+        expr: sum(increase(webhooks_worker_errors_total{kind="unexpected"}[1h])) > 0
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The worker hit an unexpected error. Its log has the traceback."

@@ -1,0 +1,9 @@
+{
+  "name": "webhook-service-interop",
+  "private": true,
+  "description": "Checks the service's webhooks with the official Standard Webhooks JavaScript library",
+  "type": "module",
+  "dependencies": {
+    "standardwebhooks": "1.4.2"
+  }
+}
