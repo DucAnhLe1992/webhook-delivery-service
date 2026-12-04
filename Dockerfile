@@ -8,7 +8,7 @@
 
 FROM ghcr.io/astral-sh/uv:0.9.14@sha256:fef8e5fb8809f4b57069e919ffcd1529c92b432a2c8d8ad1768087b0b018d840 AS uv
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS build
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS build
 COPY --from=uv /uv /usr/local/bin/uv
 # Compile to bytecode now, so that containers start faster. Copy files from uv's cache instead of
 # linking them, as the cache is left behind. Use the image's Python, never a downloaded one.
@@ -23,7 +23,7 @@ COPY src ./src
 # The service itself, installed like a dependency, so that the image needs no source tree.
 RUN uv sync --locked --no-dev --no-editable
 
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 # Not root: the processes need no privileges, and none of them writes to disk.
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin app
 WORKDIR /app
