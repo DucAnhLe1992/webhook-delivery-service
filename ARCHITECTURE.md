@@ -944,10 +944,12 @@ flowchart TB
   seconds, and restarts it after 60. A database outage must not restart the API, so Render checks
   `/health`. A worker that cannot start stops the container, which shows as a failed deploy or a
   service that keeps restarting.
-- **Stopping.** Render sends `SIGTERM` and waits `maxShutdownDelaySeconds`, 60 in `render.yaml`,
-  before `SIGKILL`. The API stops taking connections and gives its requests up to 20 seconds; the
+- **Stopping.** Render sends `SIGTERM` and waits 30 seconds before `SIGKILL`. A free service
+  cannot wait longer: Render refuses `maxShutdownDelaySeconds` on the free plan. The 30 seconds
+  are enough. The API stops taking connections and gives its requests up to 20 seconds; the
   worker finishes its delivery, at most about 15 seconds for the attempt plus the bounded
-  database calls. Idle, the container stopped in 0.43 seconds.
+  database calls. A delivery cut short by a `SIGKILL` anyway is sent again once its claim
+  expires. Idle, the container stopped in 0.43 seconds.
 - **Sleeping.** Only incoming requests keep a free service awake, so the worker sends only while
   something uses the API. A retry due while it sleeps is sent at the next request; attempts are
   not used up, only delayed. While a free service wakes, Render holds a program's request until

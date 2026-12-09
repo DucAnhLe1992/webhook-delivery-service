@@ -59,7 +59,7 @@ Checked against the providers' documentation in December 2026:
 | Sleeping | Spins down after 15 minutes without an incoming request, and takes about a minute to wake. | Suspends the database after 5 minutes without activity, and resumes in under a second. |
 | Monthly allowance | 750 instance hours for the whole workspace, shared with your other free services. Past it, all of them are suspended until the next month. | 100 compute-hours per project, about 400 hours at the smallest size, and 5 GB of data sent. Using up either suspends the project until the next month. An idle project is never paused. |
 | Size | 512 MB of memory. Measured: the service, API and worker, uses about 150 MB; the receiver about 50 MB. | 1 GB of storage per project, 20 GB per account; past it, writes fail. Measured: a delivered event takes about 0.8 KB with its attempt, so about a million fit. |
-| Not included | Background workers, pre-deploy commands, cron jobs, shell access, private networking into the service, more than one instance. Rollback to the two most recent deploys only. | Restoring to a moment more than 6 hours ago. |
+| Not included | Background workers, pre-deploy commands, cron jobs, shell access, private networking into the service, more than one instance, more than 30 seconds between `SIGTERM` and `SIGKILL`. Rollback to the two most recent deploys only. | Restoring to a moment more than 6 hours ago. |
 
 What that means for deliveries:
 
@@ -231,7 +231,7 @@ sequenceDiagram
     R->>R: send traffic to the new instance
     R->>O: SIGTERM
     O->>O: the API finishes its requests, the worker its delivery
-    Note over O: killed after 60 s if still running (maxShutdownDelaySeconds)
+    Note over O: killed after 30 s if still running
 ```
 
 - **Migrations run before the code that needs them.** The `migrate` job runs only after every

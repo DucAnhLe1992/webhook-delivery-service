@@ -17,7 +17,7 @@ from webhook_service.logs import configure_logging
 # When asked to stop, the API stops taking connections and gives the requests in progress this
 # long to finish, then cancels them. Every wait on the database has a limit, so a request ends
 # well within it. It must be shorter than the time the host allows before it kills the process:
-# 30 seconds by default on Render and with `docker stop`, 60 in render.yaml.
+# 30 seconds on Render, which a free service cannot lengthen, and with `docker stop`.
 GRACEFUL_SHUTDOWN_SECONDS = 20
 
 

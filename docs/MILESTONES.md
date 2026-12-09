@@ -1146,8 +1146,9 @@ previous release working into a check, and tidy up CI. Also take Dependabot's fi
   `migrate` job has no secret; Render's schema fetched with retries, and a warning instead of a
   failure when render.com cannot be reached; `promtool` on Prometheus 3.16, as in Compose.
 - Dependabot: setup-uv 10.4.1, Prometheus 3.16 and uv 0.13 merged; PostgreSQL 19 closed, with
-  every new major version of `postgres` ignored; Python 3.15 in the image kept open, for a move
-  that changes `.python-version` and CI together.
+  every new major version of `postgres` ignored; Python 3.15 in the image left open, for a move
+  that changes `.python-version` and CI together. Dependabot then closed it itself: its cooldown
+  skipped the recently pushed 3.14 and 3.15 tags, so it took 3.13 for the latest.
 - Documents: the README's opening, guarantees and highlights; DEPLOYMENT.md rechecked against
   Render's and Neon's pages, with measured sizes, what decides which commits Render deploys, and
   secrets that stay out of shell history; ARCHITECTURE.md on head-of-line blocking, on what a
@@ -1167,6 +1168,12 @@ previous release working into a check, and tidy up CI. Also take Dependabot's fi
 | A full Neon database raises `DiskFull`, an `OperationalError`, so the API answers `503` and the worker retries, as during an outage. Nothing is lost. | A row in the troubleshooting table. |
 | The gate, run over all five migrations, flags seven operations in 0003 and 0004, and 0005's check constraint. 0004 would have broken every submission of the release before it. | The gate starts at 0005, the first migration written after 5.2; 0005 states why its constraint is safe. |
 | Dependabot moved the Prometheus image in Compose, but not the one CI's `promtool` runs from a shell command, which no ecosystem covers. | CI uses the same image, after the rule tests passed on 3.16. |
+
+**Found while deploying.**
+
+| Finding | What changed |
+|---|---|
+| Render refused the Blueprint: `maxShutdownDelaySeconds` "is not supported for free tier services". Render's documentation does not say so, and its JSON schema, which CI checks `render.yaml` against, accepts the field: only Render's own validation knows each plan's limits. | Removed. Render's 30 seconds between `SIGTERM` and `SIGKILL` are enough: the API gives its requests 20, and the worker's delivery in progress takes about 15, plus bounded database calls. |
 
 **Decided against.**
 

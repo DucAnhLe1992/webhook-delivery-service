@@ -20,8 +20,9 @@ services:
     # A commit is deployed once all its GitHub checks pass. The last of them migrates the
     # database (.github/workflows/ci.yml), so new code never meets an old schema.
     autoDeployTrigger: checksPass
-    # Time for the worker to finish the delivery in progress before Render kills the process.
-    maxShutdownDelaySeconds: 60
+    # Render kills the process 30 seconds after SIGTERM. A free service cannot set a longer
+    # maxShutdownDelaySeconds, and needs none: the API gives its requests 20 seconds, and the
+    # worker's delivery in progress ends well within 30.
     envVars:
       # Neon's direct connection string, not the pooled one (no -pooler in the host name).
       - key: DATABASE_URL
