@@ -1305,7 +1305,7 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   error in the worker loop.
 - **A concurrency test** runs four worker threads against thirty deliveries with futures, so an
   error or a hang in any thread fails the test, and checks that no delivery was claimed twice.
-- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 113 safeguards in turn,
+- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 114 safeguards in turn,
   from the commit before `202` to the rules of the migration test, runs the tests that must catch
   it, and puts the code back. Every removal makes a specific test fail. A removal whose code is no
   longer found is reported too, so the list cannot go stale unnoticed. The checks were first done by
@@ -1323,7 +1323,9 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   and each kind that only adds, a case that must pass.
 - **The image is tested end to end in CI**: built, started with Compose, and checked by
   `deploy/smoke_test.py`, which submits an event and asks the receiver whether it arrived. The
-  same script checks a deployment on Render.
+  same script checks a deployment on Render, where a receiver waking up holds an attempt for
+  seconds: a unit test makes it wait through `processing`, a state CI's runs pass between two
+  polls.
 - **Observability tests** read the JSON log lines and the metrics' values before and after an
   action, because the metrics are global to the test process: a request's fields and request ID,
   that no line holds an API key or event data, counts by route template, the queue read from real

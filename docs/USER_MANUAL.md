@@ -840,7 +840,7 @@ so that only signed webhooks get in, and without `RECEIVER_TOKEN`, a password fo
 `/mode`. Send it as `Authorization: Bearer <token>`:
 
 ```bash
-curl -H "Authorization: Bearer $RECEIVER_TOKEN" https://webhook-receiver.onrender.com/received
+curl -H "Authorization: Bearer $RECEIVER_TOKEN" https://webhook-receiver-x1y2.onrender.com/received
 ```
 
 | Mode | Behaviour |

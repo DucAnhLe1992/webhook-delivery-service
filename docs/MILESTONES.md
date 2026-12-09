@@ -1174,6 +1174,8 @@ previous release working into a check, and tidy up CI. Also take Dependabot's fi
 | Finding | What changed |
 |---|---|
 | Render refused the Blueprint: `maxShutdownDelaySeconds` "is not supported for free tier services". Render's documentation does not say so, and its JSON schema, which CI checks `render.yaml` against, accepts the field: only Render's own validation knows each plan's limits. | Removed. Render's 30 seconds between `SIGTERM` and `SIGKILL` are enough: the API gives its requests 20, and the worker's delivery in progress takes about 15, plus bounded database calls. |
+| The first smoke test against Render stopped after 7 seconds and reported a delivery `processing`, as if that were the end. It waited only while the delivery was `pending`. In CI, an attempt to the local receiver ends between two polls 2 seconds apart, so the script never saw `processing`; on Render, the receiver was asleep and held attempt 1 until the worker's timeout. | It follows the delivery until it is delivered or failed. A unit test plays the delivery's states as on Render, and a mutation puts the old condition back: 114 mutations in all. |
+| Render gave both services a suffix, `webhook-delivery-w7pm` and `webhook-receiver-886s`: the plain names already belonged to other services, which answer from their own servers, where a free name gets Render's `no-server` reply. Step 4's placeholder, `https://webhook-receiver.onrender.com/webhooks`, was one of them, and webhooks sent before step 5 would have gone there. | The placeholder is now `https://webhook-receiver.invalid/webhooks`: the `.invalid` domain never resolves, so attempts fail with `connection_error` and are retried until step 5 sets the real address. |
 
 **Decided against.**
 

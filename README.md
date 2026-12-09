@@ -302,7 +302,7 @@ them on trust:
 
 | Claim | Script | In CI |
 |---|---|---|
-| Removing any of 113 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
+| Removing any of 114 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
 | The official Standard Webhooks libraries, Python and JavaScript, accept the webhooks and refuse altered ones | `tests/unit/test_signing_interop.py`, `dev/interop/` | On every push |
 | The alert rules fire when they should, and only then | `deploy/prometheus/alerts_test.yml` | On every push |
 | The image delivers an event end to end, to a receiver that confirms it | `deploy/smoke_test.py`, against Compose or a deployment | On every push |

@@ -39,6 +39,7 @@ SERVER = "src/webhook_service/server.py"
 API_AND_WORKER = "src/webhook_service/api_and_worker.py"
 RECEIVER = "src/webhook_service/receiver.py"
 MIGRATIONS = "alembic/env.py"
+SMOKE_TEST = "deploy/smoke_test.py"
 
 WORKER_TESTS = "tests/integration/test_worker.py"
 API_TESTS = "tests/integration/test_deliveries_api.py"
@@ -55,6 +56,7 @@ SUPERVISOR_TESTS = "tests/unit/test_api_and_worker.py"
 RECEIVER_TESTS = "tests/unit/test_receiver.py"
 CONCURRENCY_TESTS = "tests/unit/test_concurrency_limit.py"
 MIGRATION_GATE = "tests/unit/test_migrations.py"
+SMOKE_TEST_TESTS = "tests/unit/test_smoke_test.py"
 
 
 @dataclass(frozen=True)
@@ -1023,6 +1025,14 @@ MUTATIONS = [
         "        return function.attr"
         ' if getattr(function.value, "id", "") in ("op", "sa") else ""\n',
         MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the smoke test takes an attempt in progress for the end",
+        SMOKE_TEST,
+        '        if delivery["status"] in FINISHED:\n',
+        '        if delivery["status"] != "pending":\n',
+        SMOKE_TEST_TESTS,
     ),
 ]
 

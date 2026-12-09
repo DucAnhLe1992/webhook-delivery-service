@@ -23,6 +23,9 @@ import httpx2
 
 # A sleeping free service holds a request for about a minute while it wakes up.
 REQUEST_TIMEOUT_SECONDS = 90
+# A delivery is finished once delivered or failed. While it is processing, a worker is making an
+# attempt, which a receiver that is waking up holds until the worker's timeout.
+FINISHED = ("delivered", "failed")
 
 
 def say(message: str) -> None:
@@ -68,10 +71,11 @@ def follow(api: httpx2.Client, delivery_id: str, deadline: float) -> dict[str, A
     reported = None
     while True:
         delivery: dict[str, Any] = api.get(f"/deliveries/{delivery_id}").raise_for_status().json()
-        if delivery["status"] != "pending":
+        if delivery["status"] in FINISHED:
             return delivery
+        # Pending again after an attempt: the attempt failed, and the worker tries again later.
         progress = (delivery["attempt_count"], delivery["last_error_category"])
-        if progress != reported and delivery["attempt_count"]:
+        if delivery["status"] == "pending" and delivery["attempt_count"] and progress != reported:
             reported = progress
             say(
                 f"Attempt {delivery['attempt_count']} failed "
@@ -79,7 +83,7 @@ def follow(api: httpx2.Client, delivery_id: str, deadline: float) -> dict[str, A
                 "the worker tries again later. A receiver that was asleep is waking up."
             )
         if time.monotonic() > deadline:
-            sys.exit(f"The delivery is still pending after the wait: {delivery}")
+            sys.exit(f"The delivery is still {delivery['status']} after the wait: {delivery}")
         time.sleep(2)
 
 
