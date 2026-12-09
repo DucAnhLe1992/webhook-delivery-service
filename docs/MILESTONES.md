@@ -3,9 +3,10 @@
 The service was built in four milestones, tightened in a pass called 4.1 after an external review,
 then prepared to run for real in milestone 5: opened to several producers safely in 5.1, given a
 limit on every wait in 5.2, made observable and repairable in 5.3, fixed after a second external
-review in 5.3.1, and deployed on free plans in 5.4. Each milestone added a single guarantee, then
-ended with three experiments that broke the system on purpose. Each experiment's result explains
-why the next milestone was needed. This document records the steps, the questions and the answers.
+review in 5.3.1, deployed on free plans in 5.4, and checked again after a third review in 5.4.1.
+Each milestone added a single guarantee, then ended with three experiments that broke the system on
+purpose. Each experiment's result explains why the next milestone was needed. This document records
+the steps, the questions and the answers.
 
 For how the finished service works, see the [user manual](USER_MANUAL.md) and
 [ARCHITECTURE.md](../ARCHITECTURE.md).
@@ -22,6 +23,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [5.3. Observability and operations](#milestone-53-observability-and-operations) | `milestone-5.3` | JSON logs with request and delivery IDs, Prometheus metrics on ports of their own with the queue read from the database, alert rules, `webhook-admin replay` and `purge`, 33 more tests | Operators see whether anything is late and why, can follow any event, and repair failures without hand-written SQL | Every layer that drops duplicates must remember longer than the layer before it may resend |
 | [5.3.1. Review fixes](#milestone-531-review-fixes) | `milestone-5.3.1` | About a day of retries by default, replays at a rate, an idempotency window that retention may not undercut, scripts that rerun the mutation, signature, alert-rule and dead-connection checks, 17 more tests | A receiver can be down for hours without a delivery failing, a replay cannot flood a receiver that has just recovered, and a reader can rerun every check the documents describe | A test that could never fail, and a pooler that would silently drop the database limits |
 | [5.4. Deployment](#milestone-54-deployment) | `milestone-5.4` | A Docker image, the API and a worker in one container, a Render Blueprint, migrations run by CI before each deploy, a check that every connection has the database limits, a limit on requests in progress, a public-safe test receiver, Compose profiles, a smoke test, typed and audited code, 22 more tests | The service runs on the internet for free with every earlier guarantee intact, and a configuration that would weaken one, such as a pooled connection string, stops it with the fix in the message | Free hosting sleeps, so a retry waits for the next request; and stale bytecode can outlive a mutation |
+| [5.4.1. Review fixes](#milestone-541-review-fixes) | `milestone-5.4.1` | A test that reads every migration for operations that break the previous release, tests on Python 3.12 and 3.13, a warning when production was not migrated, Dependabot's first updates, documents rechecked against the providers and measured, 25 more tests | A migration that would break the release still running fails CI unless it says why it is safe, and the documents promise only what the free deployment delivers | A retry window counted in attempts survives a sleeping worker, where a deadline would fail deliveries nobody tried |
 
 ## Milestone 1: send it now
 
@@ -1109,6 +1111,164 @@ workers, a pooler between the service and its database, a proxy that holds reque
 service wakes, changed a guarantee unless the code checked for it. The service now checks what it
 depends on, the limits on each connection and the order of migrations and code, instead of
 trusting the configuration to be right.
+
+## Milestone 5.4.1: review fixes
+
+**Goal.** Answer a third external review, of milestone 5.4, before the first deployment: make the
+documents promise only what the free deployment delivers, turn the rule that migrations keep the
+previous release working into a check, and tidy up CI. Also take Dependabot's first updates.
+
+**Why.** The review read the code at 5.4 and found:
+
+- Guarantee 5 promised the last attempt about a day after the first, but on the free deployment
+  the worker sleeps with the service, and the README did not say so. The storage of Neon's free
+  plan was given as 0.5 GB; Neon's pages say 1 GB per project.
+- "Every migration keeps the previous release working" was only a convention: nothing would stop
+  a migration that drops a column. And the `migrate` job passed, green, when it had no database
+  to migrate.
+- A receiver that hangs costs a worker up to about 15 seconds per due delivery, the real design
+  limit; and the combined container lets a crash-looping worker take the API down. Both are
+  deliberate, and need explaining rather than changing.
+- The README said Python 3.12+, while CI and the image use 3.13; CI fetched Render's schema at run
+  time; the metrics are off in production; and the README's first sentence named CarRental as a
+  producer, which it is not yet.
+
+**What was built.**
+
+- `tests/unit/test_migrations.py`: it reads the `upgrade()` of every migration from 0005 on, and
+  fails on an operation that would break the previous release while it still runs: dropping or
+  renaming a table, column, index or constraint; changing a column's type; making a column
+  `NOT NULL`, or adding one without a server default; adding a unique, check, foreign-key or
+  primary-key constraint, or a unique index; and raw SQL that alters, drops or renames. A
+  migration may still do it if it says why that is safe, in `safe_for_previous_release`; 0005
+  does, for its check constraint.
+- CI: tests on Python 3.12 and 3.13; a warning, **Production database not migrated**, when the
+  `migrate` job has no secret; Render's schema fetched with retries, and a warning instead of a
+  failure when render.com cannot be reached; `promtool` on Prometheus 3.16, as in Compose.
+- Dependabot: setup-uv 10.4.1, Prometheus 3.16 and uv 0.13 merged; PostgreSQL 19 closed, with
+  every new major version of `postgres` ignored; Python 3.15 in the image kept open, for a move
+  that changes `.python-version` and CI together.
+- Documents: the README's opening, guarantees and highlights; DEPLOYMENT.md rechecked against
+  Render's and Neon's pages, with measured sizes, what decides which commits Render deploys, and
+  secrets that stay out of shell history; ARCHITECTURE.md on head-of-line blocking, on what a
+  circuit breaker would add, and on expanding before contracting.
+- 25 more tests, 195 in all, passing on Python 3.12 and 3.13. 113 mutations, 9 of them new, all
+  caught.
+
+**Found while building.**
+
+| Finding | What changed |
+|---|---|
+| Neon's free plan now gives 1 GB of storage per project, 20 GB per account: the review was right. Neon never pauses an idle project; using up the 100 CU-hours or the 5 GB of data sent suspends it until the next month. New projects get PostgreSQL 18. | DEPLOYMENT.md, rechecked against Neon's pages of November 2026. |
+| Measured: the service's container uses about 150 MB of the free instance's 512 MB, the receiver's about 50 MB; a delivered event takes about 0.8 KB with its attempt, so 1 GB holds about a million; an idle worker reads about 2 MB an hour from the database. | In DEPLOYMENT.md. The purge keeps history short; it is not needed for space. |
+| Render deploys a commit only if every check on it passed, and GitHub attaches Dependabot's update jobs to commits on `main` too: eleven Dependabot checks sat on 5.4's commit next to CI's six. A failed one would hold the deploy. | Documented, with the way out. |
+| Merging three pull requests at once cancelled one `migrate` job: GitHub keeps one waiting job per concurrency group and cancels the older one. Render skips that commit and deploys the newest, which contains it. | Documented as intended behavior. |
+| Render applies a pushed `render.yaml` through its Blueprint sync, and its documentation does not say that this waits for the checks. | Keep `render.yaml` changes out of commits that add migrations. |
+| A full Neon database raises `DiskFull`, an `OperationalError`, so the API answers `503` and the worker retries, as during an outage. Nothing is lost. | A row in the troubleshooting table. |
+| The gate, run over all five migrations, flags seven operations in 0003 and 0004, and 0005's check constraint. 0004 would have broken every submission of the release before it. | The gate starts at 0005, the first migration written after 5.2; 0005 states why its constraint is safe. |
+| Dependabot moved the Prometheus image in Compose, but not the one CI's `promtool` runs from a shell command, which no ecosystem covers. | CI uses the same image, after the rule tests passed on 3.16. |
+
+**Decided against.**
+
+- **Failing the `migrate` job when the secret is missing.** It would mark every fork's `main` red,
+  and the startup schema check already keeps code from serving on a schema that is behind.
+- **A copy of Render's schema in the repository.** It would go stale; the live one, with a warning
+  when it cannot be fetched, follows what Render accepts without making deploys depend on it.
+- **A SQL migration linter, such as Squawk.** It mixes compatibility rules with locking rules, and
+  reads SQL. The gate needs only compatibility, for Alembic's operations, and its rules fit in a
+  page of Python with a case for each.
+- **Rewriting 0001 to 0004.** They ran before anything was deployed, and changing them would
+  change nothing that runs.
+- **A circuit breaker,** as in 5.3.1: the features are frozen. ARCHITECTURE.md now describes what
+  it would add, and when it becomes necessary.
+
+**Experiments.**
+
+1. **Drop a column.** Add `alembic/versions/0006_drop_last_error_category.py`, whose `upgrade()`
+   runs `op.drop_column("deliveries", "last_error_category")`, and run
+   `uv run pytest tests/unit/test_migrations.py`:
+
+   ```text
+   0006_drop_last_error_category.py would break the previous release, which keeps running during a deploy:
+     line 15: drop_column drops a column
+   Add first, and remove, rename or tighten only in a later release, once no running code needs the old shape. Such a migration must say why it is safe, in a module-level string named safe_for_previous_release. See ARCHITECTURE.md, Deployment.
+   ```
+
+   Delete the file afterwards. *Why can a column not be dropped in the release that stops using
+   it?*
+
+   Because for a few minutes both releases run. CI migrates first; Render then starts the new
+   instance, and the old one serves until the new one is up, and finishes its requests after
+   that. The old code still reads and writes `last_error_category`. The moment the column is
+   gone, every statement that names it fails: the old instance's reads answer `500`, and its
+   worker cannot save results, so its claims expire and deliveries are sent twice. The safe way
+   takes two releases. Release N stops using the column, which stays, unused. Release N+1 drops
+   it, and says `safe_for_previous_release = "nothing reads or writes last_error_category since
+   N"`, which is true because N is the oldest release that can still be running. This is expand
+   and contract, also called parallel change. A rename takes three steps: add the new column and
+   write both; read the new one; drop the old one. The test does not make a migration safe. It
+   makes skipping the steps a decision someone writes down, and a reviewer reads.
+
+2. **Judge the old migrations.** Set `CHECKED_FROM = "0001"` in `tests/unit/test_migrations.py`
+   and run it again. 0003 and 0004 fail; 0004 with:
+
+   ```text
+     line 69: alter_column makes a column NOT NULL
+     line 70: drop_constraint drops a constraint
+     line 71: create_unique_constraint adds a unique constraint
+     line 76: create_foreign_key adds a foreign key
+   ```
+
+   Set it back. *What would 0004 have broken, had 4.1 been deployed, and how would it have been
+   written instead?*
+
+   Every submission. 4.1 inserted with `ON CONFLICT (idempotency_key) DO NOTHING` and knew
+   nothing about producers. 0004 replaced the unique constraint on `idempotency_key` with one on
+   `(producer_id, idempotency_key)`, so PostgreSQL refuses 4.1's statement before running it, as
+   no constraint matches its conflict target; and the insert leaves `producer_id` empty, which
+   0004 makes `NOT NULL`. The old instance would have failed every `POST` until it was replaced.
+   Done safely, it takes three releases. The first adds the producers, a nullable `producer_id`
+   filled in for old rows, and the new unique constraint next to the old one; its code writes
+   `producer_id` but keeps the old conflict target. The second switches the conflict target to
+   `(producer_id, idempotency_key)`, with both constraints still in place. Only the third
+   migration makes `producer_id` required and drops the old constraint, saying that the second
+   release, now the oldest running, writes `producer_id` and no longer names the old constraint.
+   On a large table, `SET NOT NULL` would also be split, through a `NOT VALID` check constraint
+   validated separately, to keep the table's lock short; the test does not judge locking, which
+   the lock timeout bounds.
+
+3. **Sleep through the retry window.** Start the receiver with `--mode error`, the API, and a
+   worker with `MAX_ATTEMPTS=3 RETRY_BASE_DELAY_SECONDS=1 RETRY_MAX_DELAY_SECONDS=2`: it says it
+   retries each delivery for about 3 s. Submit an event. Once attempt 1 has failed, stop the
+   worker, as Render puts a free service to sleep; wait 20 seconds, switch the receiver to `ok`,
+   and start the worker again:
+
+   ```text
+   20:31:11 Attempt 1 failed with HTTP 500; stopped the worker, as Render puts a free service to sleep. Status: pending, 1 of 3 attempts used.
+   20:31:31 20 s later, far past the whole window of about 3 s, the receiver is fixed and a worker starts again.
+   20:31:31 Status: delivered, after 2 attempts.
+     attempt 1  +  0.0 s  retryable_failure  HTTP 500
+     attempt 2  + 21.2 s  delivered          HTTP 200
+   ```
+
+   *Why count attempts rather than set a deadline, now that the worker sleeps?*
+
+   Because a deadline measures time the service may not have spent trying. Suppose deliveries
+   gave up a day after they were accepted. On the free plan, an event accepted just before the
+   service fell asleep for two days would be failed when the next request woke it, after a
+   single attempt, although the receiver might have been up all along: a failure nobody tried to
+   avoid. A count measures effort. An attempt is counted only when a worker makes it, so sleeping
+   stretches the window and never shortens it, and every `failed` delivery really was tried
+   `MAX_ATTEMPTS` times. The cost is that the window has no upper bound in time: an event can
+   arrive long after it happened, and receivers must remember IDs longer, which is why the
+   documents now say "well over a day" for the free deployment. 5.3.1 chose the count because it
+   also stops a delivery that crashes every worker; sleeping is a second reason.
+
+**Lesson.** A rule kept only in a document lasts until the first change by someone who has not
+read it. The migration rule had been written down since 5.2 and followed with care; now a test
+reads every migration and asks for the reason in writing. And figures drift: the free plan's
+storage doubled after it was written down. They are now dated, checked against the providers'
+pages, and measured where they matter.
 
 ## Three hops, three identifiers
 

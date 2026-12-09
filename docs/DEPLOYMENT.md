@@ -57,8 +57,9 @@ Checked against the providers' documentation in December 2026:
 | Limit | Render free web service | Neon free plan |
 |---|---|---|
 | Sleeping | Spins down after 15 minutes without an incoming request, and takes about a minute to wake. | Suspends the database after 5 minutes without activity, and resumes in under a second. |
-| Monthly allowance | 750 instance hours for the whole workspace, shared with your other free services. Past it, all of them are suspended until the next month. | 100 compute-hours per project, about 400 hours at the smallest size. Storage 0.5 GB. |
-| Not included | Background workers, pre-deploy commands, cron jobs, shell access, private networking into the service, more than one instance. Rollback to the two most recent deploys only. | Point-in-time restore beyond 6 hours. |
+| Monthly allowance | 750 instance hours for the whole workspace, shared with your other free services. Past it, all of them are suspended until the next month. | 100 compute-hours per project, about 400 hours at the smallest size, and 5 GB of data sent. Using up either suspends the project until the next month. An idle project is never paused. |
+| Size | 512 MB of memory. Measured: the service, API and worker, uses about 150 MB; the receiver about 50 MB. | 1 GB of storage per project, 20 GB per account; past it, writes fail. Measured: a delivered event takes about 0.8 KB with its attempt, so about a million fit. |
+| Not included | Background workers, pre-deploy commands, cron jobs, shell access, private networking into the service, more than one instance. Rollback to the two most recent deploys only. | Restoring to a moment more than 6 hours ago. |
 
 What that means for deliveries:
 
@@ -81,7 +82,9 @@ What that means for deliveries:
   webhook is never marked delivered without reaching the receiver.
 - **The database wakes with the service.** The worker polls once a second, which keeps Neon awake
   while the service is. When Render spins the service down, Neon suspends 5 minutes later. The
-  compute-hours used are roughly the hours the service is awake.
+  compute-hours used are roughly the hours the service is awake. The polling also counts towards
+  the 5 GB of data Neon sends: measured locally, an idle worker reads about 2 MB an hour, so even
+  a month without sleep would use about 1.4 GB, plus a little for TLS.
 - **No metrics.** Nothing outside the container can reach a free service's other ports, so
   `API_METRICS_PORT` and `WORKER_METRICS_PORT` are `0`. Follow it with the logs, the API, SQL and
   `webhook-admin` instead; see [Operating it](#operating-it).
@@ -95,9 +98,12 @@ You need accounts on GitHub, Render and Neon, and this repository on GitHub with
 
 ### 1. Create the database on Neon
 
-1. In the Neon console, create a project in **AWS Europe Central 1 (Frankfurt)**.
-2. Open **Connect**, choose the branch `main` and the database `neondb`, and turn
-   **Connection pooling off**. Copy the connection string. It looks like
+1. In the Neon console, create a project. Name it as you like, keep the default **Postgres
+   version 18**, which CI tests (a later major version needs a new project), and choose the
+   region **AWS Europe Central 1 (Frankfurt)**.
+2. Click **Connect** in the console's navigation. In the **Connect to your branch** dialog, keep
+   the branch `main`, the database `neondb` and the role `neondb_owner`, and turn the
+   **Connection pooling** switch off. Copy the connection string. It looks like
    `postgresql://neondb_owner:...@ep-cool-name-123456.eu-central-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require`.
 
 The host name must not contain `-pooler`. Neon's pooled endpoint is PgBouncer in transaction
@@ -107,12 +113,14 @@ refuse to start with
 [Limits set on every connection](../ARCHITECTURE.md#limits-set-on-every-connection).
 
 The connection string holds the database password. Keep it out of files that Git tracks, and out
-of `.env`, which holds your local settings: set it in your shell for the commands below.
+of `.env`, which holds your local settings: set it in your shell for the commands below. Never
+paste it into a chat or an issue.
 
 ### 2. Prepare the database from your machine
 
 ```bash
-export DATABASE_URL='postgresql://neondb_owner:...@ep-cool-name-123456.eu-central-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require'
+# Asks for the connection string without showing it or saving it in your shell's history.
+read -rsp 'Neon direct connection string: ' DATABASE_URL && echo && export DATABASE_URL
 
 uv run alembic upgrade head                     # create the tables
 uv run webhook-admin create-producer smoke      # for the smoke test; keep the key
@@ -121,8 +129,9 @@ uv run webhook-admin new-webhook-secret         # the webhook secret; keep it fo
 unset DATABASE_URL
 ```
 
-The service accepts the URL as Neon gives it. Each API key is printed once; if one is lost, create
-another with `webhook-admin create-key <producer>`.
+The service accepts the URL as Neon gives it. Each API key is printed once: keep it, and the
+secret, in a password manager. If a key is lost, create another with
+`webhook-admin create-key <producer>`.
 
 ### 3. Let CI migrate the database
 
@@ -130,18 +139,24 @@ The `migrate` job in `.github/workflows/ci.yml` runs `alembic upgrade head` on t
 database, on every push to `main`, once every other check has passed. It reads the connection
 string from a secret of the GitHub environment `production`:
 
-1. In the repository on GitHub, open **Settings**, then **Environments**, and create `production`
-   (the first run of the job creates it too).
-2. Add an **environment secret** `DATABASE_URL` with the same direct connection string.
+1. In the repository on GitHub, open **Settings**, then **Environments**, then `production`. The
+   first run of the `migrate` job created it; if it is missing, create it.
+2. Under **Deployment branches and tags**, choose **Selected branches and tags** and add `main`.
+   Only jobs running on `main` can then read the environment's secrets.
+3. Under **Environment secrets**, add `DATABASE_URL` with the same direct connection string. Or,
+   from this checkout, `gh secret set DATABASE_URL --env production`, which asks for the value
+   without showing it.
 
-Until the secret exists, the job succeeds without migrating anything. To approve each migration
-by hand, add yourself as a required reviewer of the environment; deploys then wait for the
-approval too.
+Until the secret exists, the job migrates nothing and shows the warning **Production database
+not migrated**. To approve each migration by hand, add yourself as a required reviewer of the
+environment; deploys then wait for the approval too.
 
 ### 4. Create the services on Render
 
-1. In the Render dashboard, choose **New**, then **Blueprint**, and connect this repository. Render
-   reads `render.yaml` and lists the two services.
+1. In the Render dashboard, choose **New**, then **Blueprint**, and click **Connect** next to this
+   repository. If it is not listed, give Render's GitHub app access to it (**Configure account**,
+   or on GitHub: **Settings**, **Applications**, Render, **Repository access**). Name the
+   Blueprint, keep the branch `main`, and Render lists the two services from `render.yaml`.
 2. Fill in the values the Blueprint asks for:
 
    | Service | Variable | Value |
@@ -152,8 +167,8 @@ approval too.
    | `webhook-receiver` | `WEBHOOK_SECRETS` | The same `whsec_...` secret. |
 
    `RECEIVER_TOKEN` is generated by Render. The other settings are in `render.yaml`.
-3. Apply the Blueprint. Render builds the image from the `Dockerfile` for each service and starts
-   them. The first build takes a few minutes.
+3. Click **Deploy Blueprint**. Render builds the image from the `Dockerfile` for each service and
+   starts them right away. The first build takes a few minutes.
 
 The `webhook-delivery` log then shows, as JSON lines, `started the API (pid …) and the worker
 (pid …)`, the worker's `started ... retrying each delivery for about 24 h`, and Uvicorn's
@@ -175,8 +190,8 @@ whether the webhook really arrived. Take `RECEIVER_TOKEN` from the receiver's **
 on Render:
 
 ```bash
-export API_KEY=wds_...        # the smoke producer's key, from step 2
-export RECEIVER_TOKEN=...     # from Render
+read -rsp 'API key of the smoke producer: ' API_KEY && echo && export API_KEY   # from step 2
+read -rsp 'RECEIVER_TOKEN: ' RECEIVER_TOKEN && echo && export RECEIVER_TOKEN    # from Render
 uv run python deploy/smoke_test.py \
   --api https://webhook-delivery.onrender.com \
   --receiver https://webhook-receiver.onrender.com
@@ -224,8 +239,20 @@ sequenceDiagram
   job included. A failed migration fails the check, and the old code keeps running.
 - **Old code keeps working with the new schema,** for the minutes between the migration and the
   deploy, and while both instances run. The schema check accepts a newer revision, and every
-  migration must keep the previous version working: add first, remove later. See
-  [Liveness, readiness and the schema](../ARCHITECTURE.md#liveness-readiness-and-the-schema).
+  migration must keep the previous version working: add first, remove later.
+  `tests/unit/test_migrations.py` fails on a migration that does not, unless it says why it is
+  safe. See [Deployment](../ARCHITECTURE.md#deployment).
+- **Every check on the commit counts,** not only CI's: GitHub also attaches Dependabot's update
+  jobs, and its check of `.github/dependabot.yml`, to commits on `main`. Render deploys a commit
+  only if each of them passed, was skipped or was neutral; a failed or cancelled one holds the
+  deploy until a later commit passes, or until you deploy by hand (**Manual Deploy**).
+- **Commits that arrive together deploy once.** The `migrate` job runs one at a time, and GitHub
+  cancels an older waiting one when a newer one queues. Render skips the commits whose job was
+  cancelled, and deploys the newest, which contains them.
+- **A change to `render.yaml` is applied when it is pushed,** by Render's Blueprint sync, and
+  Render's documentation does not say that this waits for the checks. Keep `render.yaml` changes
+  out of commits that add migrations. A commit whose message contains `[skip render]` is not
+  deployed, which suits documentation changes.
 - **For a while two workers run,** the old instance's and the new one's. They share the queue as
   any two workers do.
 - **Render checks `/health`, not `/ready`.** Render stops routing to an instance whose health check
@@ -249,7 +276,7 @@ boundary; Render's free plan has no shell.
 | See the queue, or anything else | Neon's SQL editor, with the queries in [Checking health with SQL](USER_MANUAL.md#checking-health-with-sql). |
 | Add a producer, add or revoke a key | `uv run webhook-admin create-producer`, `create-key`, `revoke-key`, `list`. |
 | Replay failed deliveries | `uv run webhook-admin replay --failed-since <time>`; they are sent once the service is awake. |
-| Purge old deliveries | `uv run webhook-admin purge`, now and then. With 0.5 GB of storage, it matters sooner than usual. |
+| Purge old deliveries | `uv run webhook-admin purge`, now and then. A delivered event takes about 0.8 KB, so Neon's 1 GB holds about a million: at demo traffic, the purge keeps the history short rather than saving space. |
 | Watch the free allowances | Render: **Billing**, monthly included usage. Neon: the project's **Usage** page. |
 | Check that it works | `deploy/smoke_test.py`, as in [step 6](#6-check-it-end-to-end). |
 
@@ -279,7 +306,9 @@ secret on GitHub, and wherever you keep it for `webhook-admin`.
 | `webhook-delivery` restarts again and again; its log says `The worker cannot start: the database refused the time limits ... Use a direct (unpooled) connection` | `DATABASE_URL` is Neon's pooled connection string. | Use the direct one, without `-pooler` in the host name. |
 | The same, with `the database does not apply the time limits` | The database, or a pooler in front of it, drops the limits without a word. | As above. |
 | The log says `The worker cannot start: the database has no tables yet` or `needs 0005 or later` | The migrations did not run on this database. | Check the `migrate` job on GitHub and its `DATABASE_URL` secret, or run `uv run alembic upgrade head` from your machine. |
-| A push to `main` is not deployed | A check failed, so Render waits; or the commit is still being checked. | Look at the commit's checks on GitHub. Render deploys once all of them pass. |
+| A push to `main` is not deployed | A check failed or was cancelled, CI's or one of Dependabot's; or the commit is still being checked. | Look at the commit's checks on GitHub, and re-run a failed one. A later commit whose checks pass deploys everything up to it. |
+| The `migrate` job shows **Production database not migrated** | The `production` environment has no `DATABASE_URL` secret, or the job did not run on `main`. | Add the secret as in [step 3](#3-let-ci-migrate-the-database), and re-run the job. |
+| Submissions answer `503` while reads still work, and Neon's usage page shows the project at 1 GB | The Free plan's storage is full, so writes fail. Nothing is lost: producers retry, and the worker tries again. | Run `uv run webhook-admin purge`, with a shorter `RETENTION_DAYS` if need be, though not below `IDEMPOTENCY_WINDOW_DAYS`. |
 | The `migrate` job fails with `canceling statement due to lock timeout` three times | A long transaction holds a table the migration changes, perhaps an open SQL editor session. | End it, then re-run the job. |
 | Deliveries fail with `connection_error`, `timeout` or HTTP `404` | `RECEIVER_URL` is wrong, or the receiver is down. | Fix it as in [step 5](#5-point-the-worker-at-the-receiver), then replay the failed deliveries. |
 | Deliveries fail with HTTP `401` | The receiver's `WEBHOOK_SECRETS` differs from the service's. | Give both the same secret, then replay. |

@@ -10,7 +10,15 @@ on:
 
 jobs:
   test:
+    name: test (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version pyproject.toml allows, and the one the image runs.
+        python: ["3.12", "3.13"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
     services:
       postgres:
         image: postgres:18-alpine
@@ -46,7 +54,7 @@ jobs:
         run: |
           promtool() {
             docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
-              prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996 "$@"
+              prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06 "$@"
           }
           promtool check rules /etc/prometheus/alerts.yml
           promtool test rules /etc/prometheus/alerts_test.yml
@@ -78,9 +86,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - name: The Render Blueprint is valid
-        run: >-
-          uvx check-jsonschema==0.40.0
-          --schemafile https://render.com/schema/render.yaml.json render.yaml
+        run: |
+          # Checked against the schema Render publishes now. A deploy waits for this check, so
+          # when render.com cannot be reached, it warns instead of failing.
+          schema="$RUNNER_TEMP/render.schema.json"
+          if curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+              --max-time 30 --output "$schema" https://render.com/schema/render.yaml.json; then
+            uvx check-jsonschema==0.40.0 --schemafile "$schema" render.yaml
+          else
+            echo "::warning title=render.yaml not checked::Render's schema could not be downloaded."
+          fi
       - name: The image builds, and the service in it delivers an event end to end
         run: |
           WEBHOOK_SECRETS="$(uv run --locked webhook-admin new-webhook-secret)"
@@ -125,6 +140,12 @@ jobs:
             sleep 20
           done
           exit 1
-      - name: Nothing to migrate
+      - name: Warn that the production database was not migrated
         if: env.DATABASE_URL == ''
-        run: echo "The production environment has no DATABASE_URL secret yet, so nothing was migrated."
+        run: |
+          # A warning, not a failure: forks and repositories without a deployment have no secret.
+          # Should Render deploy anyway, a new instance whose code needs a newer schema refuses
+          # to start, and the old one keeps serving.
+          message="The production environment has no DATABASE_URL secret, so nothing was migrated."
+          echo "::warning title=Production database not migrated::$message"
+          echo "**Production database not migrated.** $message" >> "$GITHUB_STEP_SUMMARY"

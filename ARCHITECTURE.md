@@ -583,6 +583,14 @@ state that every worker reads and writes on every attempt. With a single receive
 window already prevents the harm that mattered, every delivery failing during an outage of an
 hour or two, so the breaker is left for when the service sends to several receivers.
 
+With several receivers it becomes necessary, for fairness as well as for cost. Workers claim the
+delivery that has been due longest, whatever its receiver, so a backlog for one receiver that
+hangs would hold up the deliveries to all the others: head-of-line blocking. The next step would
+be state per destination: after a run of failures, stop claiming that receiver's deliveries
+(open); after a cool-down, let a single attempt through as a probe (half-open); on success,
+resume (closed), and on failure, wait again. Deliveries to the other receivers carry on
+throughout.
+
 ## Bounded waits
 
 A wait without a limit turns one stuck transaction, a frozen process or a broken network into
@@ -735,8 +743,8 @@ database itself.
 - "Recent enough" means at least `schema.REQUIRED_REVISION`, not exactly it. Migrations run
   before new code replaces old code, so for a while old code runs against the newer schema, and
   each migration must keep it working: add first, and remove only once no code uses the old
-  shape. If old code went unready as soon as a migration ran, every deploy would take the service
-  down. Revisions are numbered in order, so comparing their numbers tells which is later; a test
+  shape. A test enforces it; see [Deployment](#deployment). If old code went unready as soon as a
+  migration ran, every deploy would take the service down. Revisions are numbered in order, so comparing their numbers tells which is later; a test
   keeps them that way.
 - The worker checks the same thing when it starts. If the database cannot be reached, it waits
   and tries again: a database that starts after the worker is normal. If the schema is behind, it
@@ -916,7 +924,22 @@ flowchart TB
   other check passed, and Render deploys a commit only once all its checks have passed
   (`autoDeployTrigger: checksPass`). Old code keeps running against the new schema meanwhile,
   which the schema check allows and every migration must support. Running migrations when a
-  container starts would race between the two instances that overlap during a deploy.
+  container starts would race between the two instances that overlap during a deploy. Without
+  the production secret, the job warns that nothing was migrated rather than failing, so that a
+  fork or a repository without a deployment stays green; were Render to deploy anyway, a new
+  instance whose code needs a newer schema would refuse to start, and the old one would keep
+  serving.
+- **Expand, then contract.** For a migration to keep the previous release working, it may only
+  add: new tables, nullable columns or ones with a server default, ordinary indexes. Dropping,
+  renaming or tightening (a `NOT NULL`, a type change, a new unique, check or foreign-key
+  constraint) waits for a later release, once nothing running needs the old shape.
+  `tests/unit/test_migrations.py` reads the `upgrade()` of every migration from 0005 on and
+  fails on such an operation, and on raw SQL that alters, drops or renames, unless the migration
+  states why it is safe in `safe_for_previous_release`, which review then reads. 0005 does, for
+  its check constraint. Run over 0001 to 0004, written before the rule, it flags seven
+  operations; 0004 alone would have broken every submission of the release before it: that
+  release inserted without `producer_id`, which 0004 makes required, and named a unique
+  constraint in `ON CONFLICT` that 0004 drops.
 - **Liveness as the health check.** Render stops routing to an instance whose check fails for 15
   seconds, and restarts it after 60. A database outage must not restart the API, so Render checks
   `/health`. A worker that cannot start stops the container, which shows as a failed deploy or a
@@ -1085,7 +1108,9 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
    `CLAIM_TIMEOUT_SECONDS`. Once another worker has taken the delivery over, the old worker cannot
    change anything in the database. It cannot recall a request it already sent, though.
 5. **Bounded retries.** At most `MAX_ATTEMPTS` attempts, with growing, randomized delays that never
-   exceed `RETRY_MAX_DELAY_SECONDS`. With the defaults, retries go on for about a day.
+   exceed `RETRY_MAX_DELAY_SECONDS`. With the defaults, retries go on for about a day while a worker
+   runs. On the free deployment the worker sleeps with the service, and retries due meanwhile
+   wait for it to wake: attempts are counted only when made, so the window stretches instead.
 6. **No ordering guarantee.** A retried event can arrive after a newer one.
 7. **Untrusted answers stay harmless.** The worker reads only the receiver's status code, and no
    answer can make it read a body, run out of memory or stop.
@@ -1152,6 +1177,9 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | The worker in `webhook-api-and-worker` exits, for any reason | The supervisor stops the API and exits | The platform restarts the pair, or shows a failed deploy. |
 | The free Render service is asleep | The first request waits about a minute while it wakes | Retries due meanwhile are sent once it is awake. |
 | A migration fails in CI | The `migrate` check fails | Render does not deploy the commit; the old code keeps running. |
+| A new migration would break the release still running | `tests/unit/test_migrations.py` fails in CI | Nothing is migrated or deployed until it is split, or says why it is safe. |
+| The production secret is missing | The `migrate` job warns and migrates nothing | Should Render deploy, a new instance that needs a newer schema refuses to start; the old one keeps serving. |
+| Several commits reach `main` at once | GitHub cancels the older waiting `migrate` job | Render skips those commits and deploys the newest, which contains them. |
 
 ## Design decisions
 
@@ -1228,6 +1256,10 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | Migrations in CI, before Render deploys | At container start, or Render's pre-deploy command | Two instances overlap during a deploy and would race; the pre-deploy command is paid. CI runs them once, with retries, and blocks the deploy if they fail. |
 | `/health` as Render's health check | `/ready` | Render restarts an instance that fails it for a minute, which cures no database outage. |
 | A limit on requests in progress, in a middleware | Uvicorn's `--limit-concurrency` | Uvicorn counts open connections, idle ones too, and answers without `Retry-After`. |
+| A test that reads migrations for operations that break the previous release | Relying on review alone | A rule that only lives in documents breaks the first time someone forgets it. The test cannot judge every case, so a reviewed statement in the migration lets a safe one through. |
+| Warn when the production secret is missing | Fail the `migrate` job | Failing would mark every fork's `main` red. The startup schema check already keeps unmigrated code from serving. |
+| `render.yaml` checked against Render's live schema, with a warning if it cannot be fetched | A copy of the schema in the repository | The live schema follows what Render accepts; a copy would go stale. A deploy waits for the check, so render.com being unreachable must not fail it. |
+| Tests on Python 3.12 and 3.13 | Only the image's 3.13 | `pyproject.toml` allows 3.12, so CI tests the oldest version it allows and the one that runs. |
 | Free plans, sleeping | A paid, always-on service | A demonstration costs nothing. Retries wait for the next request; [paid plans](docs/DEPLOYMENT.md#beyond-the-free-plans) remove that. |
 
 ## Testing strategy
@@ -1271,19 +1303,22 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   error in the worker loop.
 - **A concurrency test** runs four worker threads against thirty deliveries with futures, so an
   error or a hang in any thread fails the test, and checks that no delivery was claimed twice.
-- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 104 safeguards in
-  turn, from the commit before `202` to the check that every connection has the limits, runs the
-  tests that must catch it, and puts the code back. Every removal makes a specific test fail. A
-  removal whose code is no longer found is reported too, so the list cannot go stale unnoticed.
-  The checks were first done by hand, in milestones 4.1 to 5.3; 5.3.1 made them a script anyone
-  can run, locally or from a manual GitHub workflow. Its test runs write no bytecode, which a
-  mutation undone within the same second could otherwise leave behind.
+- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 113 safeguards in turn,
+  from the commit before `202` to the rules of the migration test, runs the tests that must catch
+  it, and puts the code back. Every removal makes a specific test fail. A removal whose code is no
+  longer found is reported too, so the list cannot go stale unnoticed. The checks were first done by
+  hand, in milestones 4.1 to 5.3; 5.3.1 made them a script anyone can run, locally or from a manual
+  GitHub workflow. Its test runs write no bytecode, which a mutation undone within the same second
+  could otherwise leave behind.
 - **Deployment tests**: the supervisor runs real child processes that record which signal stopped
   them and their process group; the database-limit checks simulate both pooler behaviors on the
   psycopg dialect, and `dev/probes/pooler.py` uses a real PgBouncer; the limit on requests in
   progress is tested on the middleware and through the real app, with a request held on a row
   lock; the test receiver's token and its refusal to listen publicly without secrets are tested
   too.
+- **Migrations are checked** for operations that would break the previous release while it
+  still runs, by reading their source: each kind of operation has a case that must be flagged,
+  and each kind that only adds, a case that must pass.
 - **The image is tested end to end in CI**: built, started with Compose, and checked by
   `deploy/smoke_test.py`, which submits an event and asks the receiver whether it arrived. The
   same script checks a deployment on Render.
@@ -1311,12 +1346,12 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   transaction, and replays a rejected delivery while reading the metrics. It is a demonstration
   rather than a CI test, because it depends on timing.
 - **CI** (GitHub Actions) runs Ruff, the format check, `mypy --strict`, `alembic upgrade head`,
-  `alembic check` and the whole test suite against a PostgreSQL service container; the alert-rule
-  tests and the Prometheus configuration check; the JavaScript interoperability check; a
-  vulnerability audit of the runtime packages; and the image's smoke test, with `render.yaml`
-  checked against Render's schema. On `main`, once all of them pass, it migrates the production
-  database. The mutation script runs from a manual workflow, because it takes several minutes.
-  In 5.4 the test suite also passed on PostgreSQL 17, which Neon may run.
+  `alembic check` and the whole test suite against a PostgreSQL service container, on Python 3.12
+  and 3.13; the alert-rule tests and the Prometheus configuration check; the JavaScript
+  interoperability check; a vulnerability audit of the runtime packages; and the image's smoke test,
+  with `render.yaml` checked against Render's schema. On `main`, once all of them pass, it migrates
+  the production database. The mutation script runs from a manual workflow, because it takes several
+  minutes. In 5.4 the test suite also passed on PostgreSQL 17; Neon's default is 18, as in CI.
 
 ## Limitations and future work
 
@@ -1326,8 +1361,8 @@ CarRental use it. Known gaps:
 - An idempotency key lasts as long as its delivery. Retention may not undercut
   `IDEMPOTENCY_WINDOW_DAYS`, but nothing stops a producer from retrying later than the window.
 - No destination-level state: during a receiver outage every delivery keeps its own schedule,
-  and a receiver that hangs holds a worker for up to about 15 seconds per attempt. See
-  [Receiver outages](#receiver-outages).
+  and a receiver that hangs holds a worker for up to about 15 seconds per attempt. With several
+  receivers, one that hangs would hold up the others. See [Receiver outages](#receiver-outages).
 - The service does not schedule the purge; a scheduler must run `webhook-admin purge`.
 - The metrics ports have no authentication, and a failure between a worker's start and its first
   scrape is in the first sample, so `increase()` misses it.

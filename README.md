@@ -2,15 +2,16 @@
 
 [![CI](https://github.com/DucAnhLe1992/webhook-delivery-service/actions/workflows/ci.yml/badge.svg)](https://github.com/DucAnhLe1992/webhook-delivery-service/actions/workflows/ci.yml)
 
-A Python service that accepts events from authenticated producer apps, such as
-[CarRental](https://github.com/DucAnhLe1992/CarRental), and reliably delivers them to a receiver as
-signed webhooks.
+A Python service that accepts events from authenticated producer apps and reliably delivers them
+to a receiver as signed webhooks. It is built for apps such as
+[CarRental](https://github.com/DucAnhLe1992/CarRental), whose backend is to become its first real
+producer in the next milestone.
 
 The focus is explicit, tested guarantees rather than the number of endpoints: what survives a
 crash, what can be repeated, and what happens when the receiver is slow, down or answers with an
 error.
 
-**Stack:** Python 3.12+, FastAPI, Pydantic, PostgreSQL, SQLAlchemy 2, Alembic,
+**Stack:** Python 3.12 and 3.13, FastAPI, Pydantic, PostgreSQL, SQLAlchemy 2, Alembic,
 [HTTPX2](https://github.com/pydantic/httpx2), pytest, mypy, Ruff, uv, Docker, GitHub Actions,
 and Render and Neon to run it.
 
@@ -39,9 +40,11 @@ can be rerun with the scripts in [Verifying the claims](#verifying-the-claims).
   connection pooler that would drop them is refused.
 - **Observable and repairable.** JSON logs follow each event by request and delivery ID; Prometheus
   metrics and tested alert rules show what is late; failed deliveries are replayed at a rate a
-  recovering receiver can take.
+  recovering receiver can take. On the free deployment, which nothing can scrape, the metrics are
+  off, and the logs, the API and SQL remain.
 - **Deployed for free.** One Docker image on Render, the database on Neon, migrations run by CI
-  before every deploy, and a smoke test that follows an event all the way to the receiver.
+  before every deploy, a test that keeps every migration safe for the release still running, and a
+  smoke test that follows an event all the way to the receiver.
 
 ## How it works
 
@@ -70,7 +73,7 @@ decisions.
 
 ## Quick start
 
-You need Python 3.12+, [uv](https://docs.astral.sh/uv/) and Docker.
+You need Python 3.12 or 3.13, [uv](https://docs.astral.sh/uv/) and Docker.
 
 ```bash
 uv sync
@@ -230,6 +233,12 @@ how receivers should answer and drop duplicates.
 10. **Replays keep identity:** only failed deliveries are replayed, and a replayed delivery keeps
     its `webhook-id` and its history, with a new set of attempts.
 
+On Render's free plan, these hold with one difference in timing. The service sleeps after 15
+minutes without a request, and a sleeping worker sends nothing, so retries (5) and takeovers (4)
+that fall due meanwhile wait for the next request to wake it. Attempts are counted only when they
+are made, so sleeping fails nothing sooner; it only stretches the window, and the last attempt can
+come well over a day after the first. See [Deployment](#deployment).
+
 How each failure is handled, from a crashed API to a frozen worker, is listed in
 [ARCHITECTURE.md](ARCHITECTURE.md#guarantees-and-failure-modes), and what the security model does
 and does not cover in [its security section](ARCHITECTURE.md#security-model). Every wait and its
@@ -269,7 +278,10 @@ on it, and connect with the service's own database limits. Set `TEST_DATABASE_UR
 one. The tests delete all data in it, so they refuse a database whose name does not end in
 `_test`, or the one `DATABASE_URL` names.
 
-After changing `models.py`, generate and review a migration:
+After changing `models.py`, generate and review a migration. During a deploy the previous release
+keeps running against the migrated database, so a migration may only add: drop, rename or tighten
+in a later release, once nothing running needs the old shape. `tests/unit/test_migrations.py`
+fails on a migration that does it without saying why it is safe.
 
 ```bash
 uv run alembic revision --autogenerate -m "describe the change"
@@ -278,10 +290,10 @@ uv run alembic check   # fails if models.py and the migrations disagree
 ```
 
 CI runs Ruff, the format check, mypy, the migrations, `alembic check` and all tests against a
-PostgreSQL service; the alert-rule tests; the JavaScript interoperability check; a vulnerability
-audit of the runtime packages; and the image's end-to-end smoke test. On `main`, once all of them
-pass, it migrates the production database, and Render deploys. Actions and images are pinned, and
-Dependabot proposes updates.
+PostgreSQL service, on Python 3.12 and 3.13; the alert-rule tests; the JavaScript interoperability
+check; a vulnerability audit of the runtime packages; and the image's end-to-end smoke test. On
+`main`, once all of them pass, it migrates the production database, and Render deploys. Actions and
+images are pinned, and Dependabot proposes updates.
 
 ### Verifying the claims
 
@@ -290,7 +302,7 @@ them on trust:
 
 | Claim | Script | In CI |
 |---|---|---|
-| Removing any of 104 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
+| Removing any of 113 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
 | The official Standard Webhooks libraries, Python and JavaScript, accept the webhooks and refuse altered ones | `tests/unit/test_signing_interop.py`, `dev/interop/` | On every push |
 | The alert rules fire when they should, and only then | `deploy/prometheus/alerts_test.yml` | On every push |
 | The image delivers an event end to end, to a receiver that confirms it | `deploy/smoke_test.py`, against Compose or a deployment | On every push |
@@ -301,7 +313,7 @@ them on trust:
 uv run python dev/mutations.py                     # all; or name some: dev/mutations.py replay
 npm ci --prefix dev/interop && uv run python dev/interop/cases.py | node dev/interop/verify.mjs
 docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
-  prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
+  prom/prometheus:v3.16.0 test rules /etc/prometheus/alerts_test.yml
 uv run python dev/probes/pooler.py
 uv run python dev/probes/dead_connections.py
 ```
@@ -363,8 +375,8 @@ docs/                           user manual, deployment runbook and build histor
 
 ## Status
 
-Milestones 1 to 5.4 are done, and each is tagged (`milestone-1` to `milestone-5.4`). Milestone 5
-is complete, and the features are frozen.
+Milestones 1 to 5.4.1 are done, and each is tagged (`milestone-1` to `milestone-5.4.1`). Milestone
+5 is complete, and the features are frozen.
 
 - [x] **1. Send it now.** Direct delivery during the request, to learn what can go wrong.
 - [x] **2. Store before acknowledging.** `202` only after commit, `503` otherwise.
@@ -386,6 +398,9 @@ is complete, and the features are frozen.
   before each deploy, a check that every connection has the database limits, a limit on requests
   in progress, a public-safe test receiver, a smoke test, and type checking, a dependency audit
   and pinned actions in CI.
+- [x] **5.4.1. Review fixes.** After a third external review: a test that keeps every migration
+  safe for the release still running, tests on Python 3.12 and 3.13, a visible warning when
+  production was not migrated, and documents that match what the free plans deliver.
 - [ ] **6. Producers.** CarRental publishes its booking events through a transactional outbox,
   then Friendster.
 

@@ -1,7 +1,7 @@
 # Unit tests for alerts.yml: promtool replays these series through the rules and checks which
 # alerts fire, minute by minute. Run with:
 #   docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
-#     prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
+#     prom/prometheus:v3.16.0 test rules /etc/prometheus/alerts_test.yml
 rule_files: [alerts.yml]
 evaluation_interval: 1m
 

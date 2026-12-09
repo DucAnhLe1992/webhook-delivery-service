@@ -10,7 +10,7 @@ catch it, and puts the file back. It counts as caught only if those tests fail. 
 whose code is no longer found, or whose tests cannot run, is reported as a problem, and so is
 one that no test catches. The tests need PostgreSQL, as usual.
 
-These are the checks of milestones 4.1 to 5.4, the early ones first done by hand, kept here so
+These are the checks of milestones 4.1 to 5.4.1, the early ones first done by hand, kept here so
 that anyone can run them again.
 """
 
@@ -54,6 +54,7 @@ SERVER_TESTS = "tests/unit/test_server.py"
 SUPERVISOR_TESTS = "tests/unit/test_api_and_worker.py"
 RECEIVER_TESTS = "tests/unit/test_receiver.py"
 CONCURRENCY_TESTS = "tests/unit/test_concurrency_limit.py"
+MIGRATION_GATE = "tests/unit/test_migrations.py"
 
 
 @dataclass(frozen=True)
@@ -946,6 +947,82 @@ MUTATIONS = [
         "        del received[next(iter(received))]\n",
         "        pass\n",
         RECEIVER_TESTS,
+    ),
+    # Milestone 5.4.1: the migration gate. Its rules live in its test file, so the mutations
+    # change that file, and its own cases must notice.
+    mutation(
+        "5.4.1",
+        "the migration gate lets a column be dropped",
+        MIGRATION_GATE,
+        '    "drop_column": "drops a column",\n',
+        "",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate lets a column be renamed",
+        MIGRATION_GATE,
+        '        if keyword(call, "new_column_name") is not None:\n',
+        "        if False:\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate lets a column become NOT NULL",
+        MIGRATION_GATE,
+        '        if is_constant(keyword(call, "nullable"), False):\n',
+        "        if False:\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate lets a required column be added without a default",
+        MIGRATION_GATE,
+        "    return required and (default is None or is_constant(default, None))\n",
+        "    return False\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate lets a unique index be added",
+        MIGRATION_GATE,
+        'if name == "create_index" and is_constant(keyword(call, "unique"), True):',
+        "if False:",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate does not read raw SQL",
+        MIGRATION_GATE,
+        "        if any(RAW_DDL.search(text) for text in texts):\n",
+        "        if False:\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate reads downgrade() too",
+        MIGRATION_GATE,
+        "    for node in ast.walk(upgrade):\n",
+        "    for node in ast.walk(tree):\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate takes a blank statement for a reason",
+        MIGRATION_GATE,
+        "            and value.value.strip()\n",
+        "            and value.value\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.1",
+        "the migration gate misses batch operations",
+        MIGRATION_GATE,
+        "    if isinstance(function, ast.Attribute):\n        return function.attr\n",
+        "    if isinstance(function, ast.Attribute):\n"
+        "        return function.attr"
+        ' if getattr(function.value, "id", "") in ("op", "sa") else ""\n',
+        MIGRATION_GATE,
     ),
 ]
 

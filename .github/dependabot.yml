@@ -25,6 +25,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # A PostgreSQL major upgrade is done on purpose, not by a weekly pull request: a new major
+      # version cannot start on the old one's data, CI's tests run on 18, and on Neon it takes a
+      # new project. Minor updates still come through.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: npm
     directory: /dev/interop
     schedule:

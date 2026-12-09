@@ -70,7 +70,8 @@ What the service promises, in plain words:
   is safe either way.
 - **Every saved event is sent until it is delivered or clearly fails.** Failures are retried with
   growing waits for about a day, up to `MAX_ATTEMPTS` attempts, so a receiver can be down for
-  hours without an event failing.
+  hours without an event failing. On the free deployment, retries also wait for the sleeping
+  service to wake up, which stretches the window; see [DEPLOYMENT.md](DEPLOYMENT.md).
 - **An event may arrive more than once.** When the service cannot tell whether the receiver got it
   (a timeout, or a worker crash), it sends it again with the same `webhook-id`. Receivers must skip
   IDs they have already processed.
@@ -87,7 +88,7 @@ What the service promises, in plain words:
 
 ### Requirements
 
-- Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/)
+- Python 3.12 or 3.13, which CI tests, and [uv](https://docs.astral.sh/uv/)
 - Docker, for PostgreSQL
 
 ### First-time setup
@@ -278,6 +279,9 @@ Version 0.5.4 needs no migration either. The test receiver is now the command
 a `DATABASE_URL` that goes through a connection pooler, which would have dropped the database
 limits without a word; and the API answers `503` at once beyond `MAX_CONCURRENT_REQUESTS`
 requests in progress, 40 by default.
+
+Version 0.5.4.1 changes nothing at runtime: it adds a test that every new migration keeps the
+previous release working, and CI on Python 3.12.
 
 ## 3. Submitting events
 
@@ -670,7 +674,8 @@ Because the ID and the work commit together, a crash can never leave one without
 copies can even arrive at the same moment, when a frozen worker's request and its replacement
 overlap. The same pattern handles that: the second insert waits for the first transaction, then
 inserts nothing. Keep IDs at least as long as the retry window, about a day with the default
-settings. An operator can [replay](#replaying-failed-deliveries) a failed delivery until it is
+settings, and longer where the worker sleeps between requests, as on the free deployment. An
+operator can [replay](#replaying-failed-deliveries) a failed delivery until it is
 purged, so if replays may happen, keep IDs as long as `RETENTION_DAYS`, 30 days by default.
 CarRental already does the same for Stripe events, with its `stripe_events` table.
 
@@ -1287,7 +1292,7 @@ fires nothing. CI runs the tests on every push. To run them yourself:
 
 ```bash
 docker run --rm -v "$PWD/deploy/prometheus:/etc/prometheus:ro" --entrypoint promtool \
-  prom/prometheus:v3.5.0 test rules /etc/prometheus/alerts_test.yml
+  prom/prometheus:v3.16.0 test rules /etc/prometheus/alerts_test.yml
 ```
 
 - **`WebhookDeliveriesWaiting` is the one to page on.** It fires whatever the cause: no worker
