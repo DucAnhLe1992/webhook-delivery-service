@@ -1215,7 +1215,7 @@ wheels = [
 
 [[package]]
 name = "webhook-delivery-service"
-version = "0.5.4.1"
+version = "0.5.4.2"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

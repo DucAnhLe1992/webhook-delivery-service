@@ -16,9 +16,11 @@ error.
 and Render and Neon to run it.
 
 **How it was built:** one milestone at a time, with GitHub Copilot as a pair programmer, which is
-why every commit names it as co-author. Why each decision was made, and the experiment that led
-to it, is in [How it was built](docs/MILESTONES.md). The claims below that are not ordinary tests
-can be rerun with the scripts in [Verifying the claims](#verifying-the-claims).
+why every commit names it as co-author. The four reviews behind milestones 4.1, 5.3.1, 5.4.1 and
+5.4.2 were written by an AI assistant, Perplexity, not by people. Why each decision was made,
+and the experiment that led to it, is in [How it was built](docs/MILESTONES.md). The claims below
+that are not ordinary tests can be rerun with the scripts in
+[Verifying the claims](#verifying-the-claims).
 
 ## Highlights
 
@@ -281,10 +283,11 @@ one. The tests delete all data in it, so they refuse a database whose name does 
 After changing `models.py`, generate and review a migration. During a deploy the previous release
 keeps running against the migrated database, so a migration may only add: drop, rename or tighten
 in a later release, once nothing running needs the old shape. `tests/unit/test_migrations.py`
-fails on a migration that does it without saying why it is safe.
+fails on a migration that does it without saying why it is safe. It finds migrations as Alembic
+does, whatever their files are called; `--rev-id` keeps them numbered like the others.
 
 ```bash
-uv run alembic revision --autogenerate -m "describe the change"
+uv run alembic revision --autogenerate --rev-id 0006 -m "describe the change"
 uv run alembic upgrade head
 uv run alembic check   # fails if models.py and the migrations disagree
 ```
@@ -302,7 +305,7 @@ them on trust:
 
 | Claim | Script | In CI |
 |---|---|---|
-| Removing any of 114 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
+| Removing any of 121 safeguards makes a test fail | `dev/mutations.py`, about 6 minutes | A manual workflow, "Mutations" |
 | The official Standard Webhooks libraries, Python and JavaScript, accept the webhooks and refuse altered ones | `tests/unit/test_signing_interop.py`, `dev/interop/` | On every push |
 | The alert rules fire when they should, and only then | `deploy/prometheus/alerts_test.yml` | On every push |
 | The image delivers an event end to end, to a receiver that confirms it | `deploy/smoke_test.py`, against Compose or a deployment | On every push |
@@ -375,7 +378,7 @@ docs/                           user manual, deployment runbook and build histor
 
 ## Status
 
-Milestones 1 to 5.4.1 are done, and each is tagged (`milestone-1` to `milestone-5.4.1`). Milestone
+Milestones 1 to 5.4.2 are done, and each is tagged (`milestone-1` to `milestone-5.4.2`). Milestone
 5 is complete, and the features are frozen.
 
 - [x] **1. Send it now.** Direct delivery during the request, to learn what can go wrong.
@@ -383,24 +386,27 @@ Milestones 1 to 5.4.1 are done, and each is tagged (`milestone-1` to `milestone-
 - [x] **3. A separate worker.** Claims, sends, records and retries, independently of the API.
 - [x] **4. Reliability.** Expiring claims with fencing tokens, attempt history, backoff and
   limits, `Idempotency-Key`, and `SKIP LOCKED` for several workers.
-- [x] **4.1. Tighter guarantees.** After an external review: honest `503` answers, a sender that
-  reads only the status code, a worker no answer can crash, a hard retry cap, a guarded test
-  database, more race tests, and the demo.
+- [x] **4.1. Tighter guarantees.** After a review by Perplexity, an AI assistant: honest `503`
+  answers, a sender that reads only the status code, a worker no answer can crash, a hard retry
+  cap, a guarded test database, more race tests, and the demo.
 - [x] **5.1. Trust.** Producers with hashed, revocable API keys; deliveries and idempotency keys
   scoped per producer; an event size limit; signed webhooks with secret rotation.
 - [x] **5.2. Bounded waits.** A limit on every database wait, migrations that give up on a lock,
   TCP keepalives, `/ready` next to `/health`, and a worker that checks the schema at startup.
 - [x] **5.3. Observability and operations.** Structured logs, Prometheus metrics with the queue's
   age read from the database, tested alert rules, replays and purges.
-- [x] **5.3.1. Review fixes.** After a second external review: about a day of retries, replays at
-  a rate, an idempotency window, and scripts that rerun every check.
+- [x] **5.3.1. Review fixes.** After a second AI review: about a day of retries, replays at a
+  rate, an idempotency window, and scripts that rerun every check.
 - [x] **5.4. Deployment.** A Docker image and a Render Blueprint on free plans, migrations by CI
   before each deploy, a check that every connection has the database limits, a limit on requests
   in progress, a public-safe test receiver, a smoke test, and type checking, a dependency audit
   and pinned actions in CI.
-- [x] **5.4.1. Review fixes.** After a third external review: a test that keeps every migration
-  safe for the release still running, tests on Python 3.12 and 3.13, a visible warning when
-  production was not migrated, and documents that match what the free plans deliver.
+- [x] **5.4.1. Review fixes.** After a third AI review: a test that keeps every migration safe for
+  the release still running, tests on Python 3.12 and 3.13, a visible warning when production was
+  not migrated, and documents that match what the free plans deliver.
+- [x] **5.4.2. Last review fixes.** After a fourth AI review, and the first deployment: a
+  migration test that finds every migration and reads the functions `upgrade()` calls, a smoke
+  test that rides out a restart, and settings that never print the database password.
 - [ ] **6. Producers.** CarRental publishes its booking events through a transactional outbox,
   then Friendster.
 

@@ -113,8 +113,9 @@ refuse to start with
 [Limits set on every connection](../ARCHITECTURE.md#limits-set-on-every-connection).
 
 The connection string holds the database password. Keep it out of files that Git tracks, and out
-of `.env`, which holds your local settings: set it in your shell for the commands below. Never
-paste it into a chat or an issue.
+of `.env`, which holds your local settings: set it in your shell for the commands below. In
+`.env`, it would become the database of every local command, so that `alembic upgrade head`,
+run while writing a migration, would change production. Never paste it into a chat or an issue.
 
 ### 2. Prepare the database from your machine
 
@@ -212,8 +213,10 @@ with Compose, where everything is awake:
 On Render, if the services were asleep, the first request takes up to a minute to answer, and
 lines such as `Attempt 1 failed (timeout); the worker tries again later` come before
 `Delivered`, while the receiver wakes up. `received 2 time(s)` then means that an attempt that
-timed out still reached the receiver once it was up. The script exits with `0` when the webhook
-arrived, and with an explanation otherwise. Run it after any change to the configuration.
+timed out still reached the receiver once it was up. Through a restart, or while Neon resumes
+the database, the script asks again on `502`, `503` and `504` answers and on lost connections;
+any other failure stops it at once. It exits with `0` when the webhook arrived, and with an
+explanation otherwise. Run it after any change to the configuration.
 
 ## How a change is deployed
 
@@ -330,8 +333,9 @@ receiver and the webhook secret are the service's business. Then, for each event
 1. `POST /deliveries` with `Authorization: Bearer <key>` and an `Idempotency-Key` that names the
    event, such as `booking-42-confirmed`.
 2. Wait at least 90 seconds for the answer, because the service may be asleep.
-3. On `202`, the event is stored. On `503`, a timeout or a lost connection, retry later with the
-   same key. On `401`, `409`, `413` or `422`, fix the request; retrying will not help.
+3. On `202`, the event is stored. On `503` or another `5xx`, which Render's proxy may answer
+   while the service restarts, a timeout or a lost connection, retry later with the same key. On
+   `401`, `409`, `413` or `422`, fix the request; retrying will not help.
 
 [Submitting events](USER_MANUAL.md#3-submitting-events) has the details, and
 [the transactional outbox](USER_MANUAL.md#recommended-integration-the-transactional-outbox) shows

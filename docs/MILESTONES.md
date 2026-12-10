@@ -1,9 +1,11 @@
 # How it was built
 
-The service was built in four milestones, tightened in a pass called 4.1 after an external review,
-then prepared to run for real in milestone 5: opened to several producers safely in 5.1, given a
-limit on every wait in 5.2, made observable and repairable in 5.3, fixed after a second external
-review in 5.3.1, deployed on free plans in 5.4, and checked again after a third review in 5.4.1.
+The service was built in four milestones, tightened in a pass called 4.1 after a review by an AI
+assistant, Perplexity, then prepared to run for real in milestone 5: opened to several producers
+safely in 5.1, given a limit on every wait in 5.2, made observable and repairable in 5.3, fixed
+after a second AI review in 5.3.1, deployed on free plans in 5.4, checked again after a third
+review in 5.4.1, and after a fourth, and the first real deployment, in 5.4.2. The reviews were
+written by the AI assistant, not by people; each finding was checked against the code first.
 Each milestone added a single guarantee, then ended with three experiments that broke the system on
 purpose. Each experiment's result explains why the next milestone was needed. This document records
 the steps, the questions and the answers.
@@ -16,7 +18,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [1. Send it now](#milestone-1-send-it-now) | `milestone-1` | An endpoint that sends each webhook during the request | None yet: an event arrives only if the receiver is up at that moment | Events are lost, and a timeout means "unknown" |
 | [2. Store before acknowledging](#milestone-2-store-before-acknowledging) | `milestone-2` | PostgreSQL, `202` after commit, `503` when storage is down | An accepted event is never lost | Nothing sends the stored events |
 | [3. A separate worker](#milestone-3-a-separate-worker) | `milestone-3` | A worker process that claims, sends, records and retries | Stored events are sent and retried, even while the API is down | A crashed worker strands its delivery, retries never stop, and duplicates are possible |
-| [4. Reliability](#milestone-4-reliability) | `milestone-4` | Expiring claims, claim tokens, attempt history, backoff and limits, `Idempotency-Key`, `SKIP LOCKED` | At-least-once delivery through crashes, bounded retries, safe producer retries, many workers | Nothing new. An external review then found guarantees stated more strongly than the code kept them |
+| [4. Reliability](#milestone-4-reliability) | `milestone-4` | Expiring claims, claim tokens, attempt history, backoff and limits, `Idempotency-Key`, `SKIP LOCKED` | At-least-once delivery through crashes, bounded retries, safe producer retries, many workers | Nothing new. An AI review then found guarantees stated more strongly than the code kept them |
 | [4.1. Tighter guarantees](#milestone-41-tighter-guarantees) | `milestone-4.1` | A sender that reads only the status code, a worker loop no error can stop, honest `503` answers, a hard retry cap, a guarded test database, 14 more tests, the demo | Every guarantee worded exactly as the code keeps it, and no receiver answer can stop a worker | The remaining work is operations (milestone 5) |
 | [5.1. Trust](#milestone-51-trust) | `milestone-5.1` | Producers with hashed API keys, deliveries and idempotency keys scoped per producer, a body-size limit, signed webhooks with secret rotation, settings that never print secrets, 27 more tests | Only registered producers get in, each sees only its own deliveries, and a receiver can tell a genuine webhook from a forged, changed or replayed one | A signature covers only what it signs, so the ID, the timestamp and the producer's name must be inside it |
 | [5.2. Bounded waits](#milestone-52-bounded-waits) | `milestone-5.2` | Limits on every database wait, migrations that give up on a lock, sessions that close before the response, TCP keepalives, `/ready` next to `/health`, a worker that waits for the database and checks its schema, 18 more tests | A stuck lock, a slow statement or a dead network gives a quick error that is retried, never a hang, and an outage makes the API unready rather than dead | A database that freezes while its network keeps answering still holds up queries already sent to it |
@@ -24,6 +26,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [5.3.1. Review fixes](#milestone-531-review-fixes) | `milestone-5.3.1` | About a day of retries by default, replays at a rate, an idempotency window that retention may not undercut, scripts that rerun the mutation, signature, alert-rule and dead-connection checks, 17 more tests | A receiver can be down for hours without a delivery failing, a replay cannot flood a receiver that has just recovered, and a reader can rerun every check the documents describe | A test that could never fail, and a pooler that would silently drop the database limits |
 | [5.4. Deployment](#milestone-54-deployment) | `milestone-5.4` | A Docker image, the API and a worker in one container, a Render Blueprint, migrations run by CI before each deploy, a check that every connection has the database limits, a limit on requests in progress, a public-safe test receiver, Compose profiles, a smoke test, typed and audited code, 22 more tests | The service runs on the internet for free with every earlier guarantee intact, and a configuration that would weaken one, such as a pooled connection string, stops it with the fix in the message | Free hosting sleeps, so a retry waits for the next request; and stale bytecode can outlive a mutation |
 | [5.4.1. Review fixes](#milestone-541-review-fixes) | `milestone-5.4.1` | A test that reads every migration for operations that break the previous release, tests on Python 3.12 and 3.13, a warning when production was not migrated, Dependabot's first updates, documents rechecked against the providers and measured, 25 more tests | A migration that would break the release still running fails CI unless it says why it is safe, and the documents promise only what the free deployment delivers | A retry window counted in attempts survives a sleeping worker, where a deadline would fail deliveries nobody tried |
+| [5.4.2. Last review fixes](#milestone-542-last-review-fixes) | `milestone-5.4.2` | A migration test that finds migrations as Alembic does and reads the functions `upgrade()` calls, a smoke test that asks again through restarts, settings that never print the database password, the reviews named as AI reviews, 8 more tests | Every migration is checked whatever its file is called, and the one end-to-end check of the deployment rides out a restart | A lint sees shapes, not meaning: a new default passed it and failed 28 of the previous release's tests |
 
 ## Milestone 1: send it now
 
@@ -235,7 +238,7 @@ every write must prove that its writer still owns the work.
 **Goal.** Make every guarantee exactly as strong as the code, no stronger, and test the edges where
 an outcome becomes uncertain. No new features.
 
-**Why.** After milestone 4, an external review (by Perplexity) read the code against the
+**Why.** After milestone 4, a review by an AI assistant, Perplexity, read the code against the
 documentation. Each finding below was checked against the code, and the behavioral ones were
 reproduced with a local test server. The two marked "found while checking" were not in the review.
 
@@ -812,9 +815,10 @@ forget what a producer may still repeat.
 
 ## Milestone 5.3.1: review fixes
 
-**Goal.** Answer a second external review. Decide what a receiver outage does, keep a replay from
-flooding a receiver that has just recovered, turn the warning about purged idempotency keys into
-a rule the service enforces, and let any reader rerun the checks these documents describe.
+**Goal.** Answer a second AI review, by Perplexity. Decide what a receiver outage does, keep a
+replay from flooding a receiver that has just recovered, turn the warning about purged
+idempotency keys into a rule the service enforces, and let any reader rerun the checks these
+documents describe.
 
 **Why.** The review read the code at milestone 5.3 and found:
 
@@ -1114,9 +1118,10 @@ trusting the configuration to be right.
 
 ## Milestone 5.4.1: review fixes
 
-**Goal.** Answer a third external review, of milestone 5.4, before the first deployment: make the
-documents promise only what the free deployment delivers, turn the rule that migrations keep the
-previous release working into a check, and tidy up CI. Also take Dependabot's first updates.
+**Goal.** Answer a third AI review, by Perplexity, of milestone 5.4, before the first
+deployment: make the documents promise only what the free deployment delivers, turn the rule
+that migrations keep the previous release working into a check, and tidy up CI. Also take
+Dependabot's first updates.
 
 **Why.** The review read the code at 5.4 and found:
 
@@ -1278,6 +1283,160 @@ read it. The migration rule had been written down since 5.2 and followed with ca
 reads every migration and asks for the reason in writing. And figures drift: the free plan's
 storage doubled after it was written down. They are now dated, checked against the providers'
 pages, and measured where they matter.
+
+## Milestone 5.4.2: last review fixes
+
+**Goal.** Answer a fourth AI review, by Perplexity, of 5.4.1 and the first deployment, then stop
+polishing and start milestone 6.
+
+**Why.** The review found two things to fix. While following a delivery, the smoke test stopped
+at the first lost connection or `503`, with a traceback, though it is the only end-to-end check of
+the real deployment; and the documents called the reviews "external", which reads as people. It
+also called the migration test a lint, not a proof: it read only the calls written inside
+`upgrade()`, so a function of the same file could hide what a migration did. Checking the review
+found more, and worse:
+
+| Found while checking | What changed |
+|---|---|
+| The migration test found migrations by file name, `NNNN_*.py`. The README's own command, `alembic revision --autogenerate -m ...`, names the file after a random revision ID, so every migration made as documented was skipped, and CI stayed green: experiment 2. | It finds them through Alembic's chain of revisions, and a case of its own checks that a file named after a random ID is found. The README adds `--rev-id`, for the numbering. |
+| Removing a column's default, `alter_column(..., server_default=None)`, passed the test, though the previous release's inserts leave `status`, `attempt_count`, `attempt_base` and `next_attempt_at` to their defaults, so every one would fail. | Flagged. |
+| Raw `CREATE UNIQUE INDEX` passed, where `create_index(..., unique=True)` did not. | Raw SQL that creates is flagged, like raw SQL that alters, drops or renames. |
+| A failing integration test printed the production database password. The local `.env` held Neon's connection string, which DEPLOYMENT.md says to keep out of it, and the settings' repr showed `DATABASE_URL` in full. No test connects to it: each uses `webhooks_test`. | The repr leaves `DATABASE_URL` out. DEPLOYMENT.md says why `.env` must not hold it: every local command, `alembic upgrade head` included, would run against production. |
+| The smoke test sent `Authorization: Bearer `, an invalid header, to a receiver without a token, and a retry that took every transport error for a passing one would have tried it until the wait was over: experiment 1, first try. | The header is sent only with a token, and a request that cannot be sent stops the script at once. |
+| Render's proxy can answer `502` while a service restarts, but the producer instructions retried only on `503`. | Producers, and the outbox relay of milestone 6, retry on any `5xx`. |
+
+**What was built.**
+
+- `deploy/smoke_test.py`: one function sends every request, and asks again until the wait is over
+  on `502`, `503` and `504`, on a refused or dropped connection and on a timeout; on any other
+  answer or error, it stops at once and says why. The readiness check, the submission, reading
+  the delivery and asking the receiver all go through it.
+- `tests/unit/test_migrations.py`: migrations found through Alembic's chain of revisions; the
+  functions of the same file that `upgrade()` calls, directly or not, read with it; removing a
+  column's default flagged, and raw SQL that creates.
+- The settings' repr leaves `DATABASE_URL` out.
+- Documents: the reviews named as AI reviews, by Perplexity, in the README and here; the commit
+  messages of 4.1 and 5.3.1 still say "external review", as published. Producers retry on any
+  `5xx`. The migration test described as a lint, with what a proof would take.
+- 8 more tests, 204 in all. 121 mutations, 7 of them new, all caught.
+
+**Decided against.**
+
+- **Running the previous release's tests against each migrated schema in CI,** the proof the
+  review describes. It would catch what experiment 3 shows, but needs the previous release's code
+  next to the new migrations, and fails for reasons other than compatibility, as three tests did
+  there. No migration is expected during milestone 6, so it would check nothing yet.
+- **Following imports and variables in the migration test.** A function from another module, or
+  SQL kept in a variable, stays unseen. Each would make a page of rules harder to read, for a
+  case the statement and review already cover.
+- **Rewriting the commit messages.** They are published, tagged, and in Render's deploy history.
+- **A screen recording now.** After milestone 6, one can show a real booking becoming a webhook,
+  which says more than the demo's scenes.
+
+**Experiments.**
+
+1. **Restart the API while the smoke test follows a delivery.** Start the receiver and the API,
+   but no worker, and run the smoke test. Once it has submitted, stop the API for 7 seconds, then
+   the database for 8, then start a worker:
+
+   ```text
+   19:39:44 Submitted delivery 94c74f8a-f892-4828-b2dc-94e80f4e9f96.
+   19:39:46 Reading the delivery failed (ConnectError: [Errno 111] Connection refused); trying again.
+   19:39:51 Reading the delivery failed (ConnectError: [Errno 111] Connection refused); trying again.
+   19:39:56 Reading the delivery failed (503 {"detail":"Storage is unavailable or too busy. Retry later."}); trying again.
+   19:40:01 Reading the delivery failed (503 {"detail":"Storage is unavailable or too busy. Retry later."}); trying again.
+   19:40:06 Delivered after 1 attempt(s), 27s after starting.
+   19:40:06 The receiver has it, received 1 time(s).
+   ```
+
+   The 5.4.1 version stopped at the first failure: `httpx2.ConnectError: [Errno 111] Connection
+   refused`, with a traceback. *Why may the smoke test ask again after these failures, and why
+   does it still stop at once on a `401` or a `404`?*
+
+   Because asking again does no harm, and these failures pass. Reading a delivery changes
+   nothing, so it can be repeated any number of times; a submission repeats its
+   `Idempotency-Key`, so a repeat after a lost answer finds the stored delivery instead of making
+   a second one, as in milestone 4. A `502`, `503` or `504`, a refused or dropped connection and a
+   timeout all say "not now": the service is restarting, waking up, or waiting for its database,
+   and the next try may work. A `401` says the key is wrong, a `404` that the address or the
+   delivery is; the next try sends the same request and gets the same answer, so asking again
+   would only hide the mistake behind five minutes of waiting. The first try of this experiment
+   found a third kind: a request that cannot even be sent, here a header with an empty token,
+   fails the same way every time, so it stops the script too. The same split holds for every
+   producer, and for CarRental's outbox relay in milestone 6: retry `5xx` and network failures
+   with the same key, and alert someone on a `4xx`.
+
+2. **Make a migration as the README said.** Run
+   `uv run alembic revision -m "stop storing the event type"`, make its `upgrade()` drop
+   `event_type`, and run `uv run pytest tests/unit/test_migrations.py`. In 5.4.1:
+
+   ```text
+   25 passed in 0.02s
+   ```
+
+   The file was `9657bd605113_stop_storing_the_event_type.py`, and the test looked only for
+   `NNNN_*.py`. Now:
+
+   ```text
+   7954a4d59bf5_stop_storing_the_event_type.py would break the previous release, which keeps running during a deploy:
+     line 19: drop_column drops a column
+   ```
+
+   Delete the file afterwards. *Why is a check that cannot find its input worse than no check at
+   all?*
+
+   Because it fails open, and silently. Without the check, everyone knows a migration needs a
+   careful review by hand. With it, CI was green, and green reads as "checked": a migration that
+   would have broken the running instance during a deploy would have passed with the check's
+   approval. A test over a list with nothing new in it looks exactly like a test that passed;
+   nothing counts what it skipped. Two changes close the gap. The test finds migrations the way
+   Alembic runs them, through the chain of revisions, so the set it checks is the set that will
+   run. And a case of its own makes a migration file named after a random ID and checks that it
+   is found, so choosing the files is tested like the rules. Test what a check reads, not only
+   how it judges.
+
+3. **Pass the check, and break the previous release anyway.** Add `0006`, whose `upgrade()`
+   gives `next_attempt_at` a default an hour ahead:
+
+   ```python
+   op.alter_column(
+       "deliveries", "next_attempt_at", server_default=sa.text("now() + interval '1 hour'")
+   )
+   ```
+
+   The migration test passes it. Then run `uv run pytest tests/integration`. The tests migrate
+   their database to the newest revision, so the code of the release before 0006 runs against
+   0006's schema: 31 of the 85 fail. With an empty 0006, 3 fail, because they expect the code's
+   schema revision to be the newest, which a real 0006 would move along. The other 28 fail
+   because of the default, in claims, retries, replays, purges and metrics:
+
+   ```text
+   >       assert process_one(db, receiver, SETTINGS) is True
+   E       AssertionError: assert False is True
+   ```
+
+   Afterwards, downgrade the test database with
+   `DATABASE_URL=postgresql://webhooks:webhooks@localhost:5433/webhooks_test uv run alembic downgrade 0005`,
+   then delete the file. *What is the difference between "the migration looks additive" and "the
+   previous release demonstrably still works", and what would it take to prove the second in
+   CI?*
+
+   The first is about shape, the second about behavior. The migration test reads a migration's
+   code and knows which operations change the schema's shape in ways the previous release's
+   statements cannot survive: a missing column, a new constraint, a removed default. A new default
+   value breaks no statement. Every insert of the previous release still succeeds; its deliveries
+   only become due an hour later, and its worker finds nothing to claim. Only running the
+   previous release shows that. In CI, the proof would be a job that takes the previous release's
+   code and tests (`git checkout <previous tag> -- src tests`), keeps the new migrations, and runs
+   those tests on a database migrated to the new head: what this experiment did by hand, because
+   the code in the working tree is the release before 0006. It costs a second test run per push,
+   and a way to tell failures about compatibility from the others, such as the three here. The
+   lint stays as the cheap first line: instant, and its message names the operation and the fix.
+
+**Lesson.** A check is only as good as what it finds to check. The review read the migration
+test's rules; the gap was in how it chose its files, and it took making a migration the
+documented way to see it. Running things for real found the rest too, as the first deployment
+had: a password printed by a failing test, a header that could never be sent. Now milestone 6.
 
 ## Three hops, three identifiers
 

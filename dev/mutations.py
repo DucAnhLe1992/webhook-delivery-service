@@ -10,7 +10,7 @@ catch it, and puts the file back. It counts as caught only if those tests fail. 
 whose code is no longer found, or whose tests cannot run, is reported as a problem, and so is
 one that no test catches. The tests need PostgreSQL, as usual.
 
-These are the checks of milestones 4.1 to 5.4.1, the early ones first done by hand, kept here so
+These are the checks of milestones 4.1 to 5.4.2, the early ones first done by hand, kept here so
 that anyone can run them again.
 """
 
@@ -1004,8 +1004,8 @@ MUTATIONS = [
         "5.4.1",
         "the migration gate reads downgrade() too",
         MIGRATION_GATE,
-        "    for node in ast.walk(upgrade):\n",
-        "    for node in ast.walk(tree):\n",
+        '    waiting = ["upgrade"]\n',
+        "    waiting = list(functions)\n",
         MIGRATION_GATE,
     ),
     mutation(
@@ -1033,6 +1033,70 @@ MUTATIONS = [
         '        if delivery["status"] in FINISHED:\n',
         '        if delivery["status"] != "pending":\n',
         SMOKE_TEST_TESTS,
+    ),
+    # Milestone 5.4.2: the last review fixes.
+    mutation(
+        "5.4.2",
+        "the migration gate finds migrations by file name",
+        MIGRATION_GATE,
+        '    scripts = ScriptDirectory(str(directory)).iterate_revisions("heads", first, '
+        "inclusive=True)\n"
+        "    return sorted(Path(script.path) for script in scripts)\n",
+        '    paths = (directory / "versions").glob("[0-9][0-9][0-9][0-9]_*.py")\n'
+        "    return sorted(path for path in paths if path.name[:4] >= first)\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.2",
+        "the migration gate ignores the functions upgrade() calls",
+        MIGRATION_GATE,
+        "            waiting += [\n"
+        "                called(node) for node in ast.walk(functions[name]) "
+        "if isinstance(node, ast.Call)\n"
+        "            ]\n",
+        "            waiting += []\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.2",
+        "the migration gate lets a column's default be removed",
+        MIGRATION_GATE,
+        '        if is_constant(keyword(call, "server_default"), None):\n',
+        "        if False:\n",
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.2",
+        "the migration gate lets raw SQL create",
+        MIGRATION_GATE,
+        'RAW_DDL = re.compile(r"\\b(create|alter|drop|rename)\\b", re.IGNORECASE)\n',
+        'RAW_DDL = re.compile(r"\\b(alter|drop|rename)\\b", re.IGNORECASE)\n',
+        MIGRATION_GATE,
+    ),
+    mutation(
+        "5.4.2",
+        "the smoke test stops at an answer that means ask again",
+        SMOKE_TEST,
+        "TRANSIENT = (502, 503, 504)\n",
+        "TRANSIENT = ()\n",
+        SMOKE_TEST_TESTS,
+    ),
+    mutation(
+        "5.4.2",
+        "the smoke test stops when a connection fails",
+        SMOKE_TEST,
+        "TRANSIENT_ERRORS = (httpx2.TimeoutException, httpx2.NetworkError, "
+        "httpx2.RemoteProtocolError)\n",
+        "TRANSIENT_ERRORS = (httpx2.TimeoutException,)\n",
+        SMOKE_TEST_TESTS,
+    ),
+    mutation(
+        "5.4.2",
+        "the settings print the database password",
+        CONFIG,
+        "        repr=False,\n",
+        "        repr=True,\n",
+        SETTINGS_TESTS,
     ),
 ]
 

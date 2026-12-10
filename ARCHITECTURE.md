@@ -933,13 +933,16 @@ flowchart TB
   add: new tables, nullable columns or ones with a server default, ordinary indexes. Dropping,
   renaming or tightening (a `NOT NULL`, a type change, a new unique, check or foreign-key
   constraint) waits for a later release, once nothing running needs the old shape.
-  `tests/unit/test_migrations.py` reads the `upgrade()` of every migration from 0005 on and
-  fails on such an operation, and on raw SQL that alters, drops or renames, unless the migration
-  states why it is safe in `safe_for_previous_release`, which review then reads. 0005 does, for
-  its check constraint. Run over 0001 to 0004, written before the rule, it flags seven
-  operations; 0004 alone would have broken every submission of the release before it: that
-  release inserted without `producer_id`, which 0004 makes required, and named a unique
-  constraint in `ON CONFLICT` that 0004 drops.
+  `tests/unit/test_migrations.py` reads what `upgrade()` runs in every migration from 0005 on,
+  the functions of the same file that it calls included, and fails on such an operation, on
+  removing a column's default, and on raw SQL that creates, alters, drops or renames, unless the
+  migration states why it is safe in `safe_for_previous_release`, which review then reads. It
+  finds the migrations through Alembic's chain of revisions, as Alembic does, so a file's name
+  does not matter. 0005 states why, for its check constraint. Run over 0001 to 0004, written
+  before the rule, it flags seven operations; 0004 alone would have broken every submission of
+  the release before it: that release inserted without `producer_id`, which 0004 makes required,
+  and named a unique constraint in `ON CONFLICT` that 0004 drops. The test reads shapes, not
+  meaning; see [Testing strategy](#testing-strategy).
 - **Liveness as the health check.** Render stops routing to an instance whose check fails for 15
   seconds, and restarts it after 60. A database outage must not restart the API, so Render checks
   `/health`. A worker that cannot start stops the container, which shows as a failed deploy or a
@@ -987,7 +990,7 @@ flowchart LR
 | Worker to receiver | A captured webhook is sent again later | The signed timestamp and the receiver's age check; within the age limit, the signed `webhook-id` and the receiver's duplicate check |
 | Receiver to worker | An answer uses up, holds up or crashes the worker | Only the status code is read; see [Retry policy](#retry-policy) |
 | Database copies | A leaked copy gives access | Only key hashes are stored, and webhook secrets are not in the database |
-| Logs | Secrets, or personal data in events, end up in logs | Bodies, API keys and secrets are never logged; settings errors never repeat a value; a caller's request ID is checked before it is logged |
+| Logs | Secrets, or personal data in events, end up in logs | Bodies, API keys and secrets are never logged; settings errors never repeat a value, and the settings never print the database password; a caller's request ID is checked before it is logged |
 | Metrics | Producers learn each other's volumes from the metrics | Metrics on ports of their own, on `127.0.0.1` by default; `/metrics` is `404` on the API's port |
 
 ### Producer authentication
@@ -1057,6 +1060,8 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 - Settings errors never repeat the rejected value (`hide_input_in_errors`). Pydantic includes the
   input by default, which would have put webhook secrets, or the password in `DATABASE_URL`, into
   startup logs.
+- The settings' repr leaves `DATABASE_URL` out. A failing test prints the settings it was given,
+  and did print a production password from a local `.env` before 5.4.2.
 - `WEBHOOK_SECRETS` is a list of `SecretStr`, which prints as `**********`.
 - The API reads its settings at startup, so an invalid value stops it with a clear message instead
   of failing every request with `500`.
@@ -1259,6 +1264,8 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 | `/health` as Render's health check | `/ready` | Render restarts an instance that fails it for a minute, which cures no database outage. |
 | A limit on requests in progress, in a middleware | Uvicorn's `--limit-concurrency` | Uvicorn counts open connections, idle ones too, and answers without `Retry-After`. |
 | A test that reads migrations for operations that break the previous release | Relying on review alone | A rule that only lives in documents breaks the first time someone forgets it. The test cannot judge every case, so a reviewed statement in the migration lets a safe one through. |
+| Migrations found through Alembic's chain of revisions | A file-name pattern | `alembic revision` names a file after a random revision ID unless given `--rev-id`. The pattern skipped such a file without a word, and a check that cannot find its input passes. |
+| The migration test as a lint | Running the previous release's tests against each migrated schema | The lint is instant and needs nothing but the file. The test run would also catch a change of meaning, and is worth building once migrations come often. |
 | Warn when the production secret is missing | Fail the `migrate` job | Failing would mark every fork's `main` red. The startup schema check already keeps unmigrated code from serving. |
 | `render.yaml` checked against Render's live schema, with a warning if it cannot be fetched | A copy of the schema in the repository | The live schema follows what Render accepts; a copy would go stale. A deploy waits for the check, so render.com being unreachable must not fail it. |
 | Tests on Python 3.12 and 3.13 | Only the image's 3.13 | `pyproject.toml` allows 3.12, so CI tests the oldest version it allows and the one that runs. |
@@ -1305,7 +1312,7 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   error in the worker loop.
 - **A concurrency test** runs four worker threads against thirty deliveries with futures, so an
   error or a hang in any thread fails the test, and checks that no delivery was claimed twice.
-- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 114 safeguards in turn,
+- **Mutation checks** are a script, `dev/mutations.py`. It removes each of 121 safeguards in turn,
   from the commit before `202` to the rules of the migration test, runs the tests that must catch
   it, and puts the code back. Every removal makes a specific test fail. A removal whose code is no
   longer found is reported too, so the list cannot go stale unnoticed. The checks were first done by
@@ -1320,12 +1327,19 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
   too.
 - **Migrations are checked** for operations that would break the previous release while it
   still runs, by reading their source: each kind of operation has a case that must be flagged,
-  and each kind that only adds, a case that must pass.
+  and each kind that only adds, a case that must pass. The migrations are found the way Alembic
+  finds them, which a case with a file named after a random revision ID checks. Reading source
+  makes it a lint, not a proof: it sees shapes, not meaning. A migration that gives
+  `next_attempt_at` a default an hour ahead passes it, yet 28 of the previous release's
+  integration tests fail against the migrated schema, because its deliveries no longer become due
+  at once (milestone 5.4.2). Running the previous release's tests against each new schema would
+  prove compatibility; it is not built yet.
 - **The image is tested end to end in CI**: built, started with Compose, and checked by
   `deploy/smoke_test.py`, which submits an event and asks the receiver whether it arrived. The
   same script checks a deployment on Render, where a receiver waking up holds an attempt for
   seconds: a unit test makes it wait through `processing`, a state CI's runs pass between two
-  polls.
+  polls. It asks again on `502`, `503` and `504` and on lost connections, as through a restart or
+  while Neon resumes the database, and stops at once on any other failure.
 - **Observability tests** read the JSON log lines and the metrics' values before and after an
   action, because the metrics are global to the test process: a request's fields and request ID,
   that no line holds an API key or event data, counts by route template, the queue read from real

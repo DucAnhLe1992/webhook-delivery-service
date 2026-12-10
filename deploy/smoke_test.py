@@ -16,6 +16,7 @@ import os
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,6 +24,12 @@ import httpx2
 
 # A sleeping free service holds a request for about a minute while it wakes up.
 REQUEST_TIMEOUT_SECONDS = 90
+# Answers that mean "ask again later": a service restarting, or briefly without its database, as
+# while Neon resumes it. Any other answer stands.
+TRANSIENT = (502, 503, 504)
+# Failures that pass in the same way: no connection, no answer in time, or a connection dropped
+# mid-answer. Other transport errors, such as a bad URL or header, recur on every try.
+TRANSIENT_ERRORS = (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError)
 # A delivery is finished once delivered or failed. While it is processing, a worker is making an
 # attempt, which a receiver that is waking up holds until the worker's timeout.
 FINISHED = ("delivered", "failed")
@@ -32,45 +39,56 @@ def say(message: str) -> None:
     print(f"{datetime.now():%H:%M:%S} {message}", flush=True)
 
 
-def wait_until_ready(api: httpx2.Client, deadline: float) -> None:
+def ask(what: str, send: Callable[[], httpx2.Response], deadline: float) -> httpx2.Response:
+    """Send a request until its answer is not transient, or the wait is over.
+
+    Asking again is safe: reading changes nothing, and a submission repeats its Idempotency-Key.
+    """
     while True:
         try:
-            response = api.get("/ready")
-            if response.status_code == 200:
-                return
+            response = send()
+            if response.status_code not in TRANSIENT:
+                return response
             problem = f"{response.status_code} {response.text[:200]}"
+        except TRANSIENT_ERRORS as error:
+            problem = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
         except httpx2.TransportError as error:
-            problem = str(error) or type(error).__name__
+            sys.exit(f"{what} cannot be sent: {type(error).__name__}: {error}")
         if time.monotonic() > deadline:
-            sys.exit(f"The API is not ready: {problem}")
-        say(f"The API is not ready yet ({problem}).")
+            sys.exit(f"{what} failed until the wait was over: {problem}")
+        say(f"{what} failed ({problem}); trying again.")
         time.sleep(5)
+
+
+def wait_until_ready(api: httpx2.Client, deadline: float) -> None:
+    response = ask("Checking that the API is ready", lambda: api.get("/ready"), deadline)
+    if response.status_code != 200:
+        sys.exit(f"The API is not ready: {response.status_code} {response.text[:200]}")
 
 
 def submit(api: httpx2.Client, deadline: float) -> str:
     # With an Idempotency-Key, a request that timed out can be sent again without a duplicate.
     key = f"smoke-{uuid.uuid4()}"
     event = {"event_type": "smoke.test", "data": {"sent_at": datetime.now(UTC).isoformat()}}
-    while True:
-        try:
-            response = api.post("/deliveries", json=event, headers={"Idempotency-Key": key})
-            if response.status_code in (200, 202):
-                return str(response.json()["delivery_id"])
-            if response.status_code != 503:
-                sys.exit(f"Submitting the event got {response.status_code}: {response.text}")
-            problem = f"503 {response.text[:200]}"
-        except httpx2.TransportError as error:
-            problem = str(error) or type(error).__name__
-        if time.monotonic() > deadline:
-            sys.exit(f"Could not submit the event: {problem}")
-        say(f"Submitting failed ({problem}); trying again with the same Idempotency-Key.")
-        time.sleep(5)
+    response = ask(
+        "Submitting the event",
+        lambda: api.post("/deliveries", json=event, headers={"Idempotency-Key": key}),
+        deadline,
+    )
+    if response.status_code not in (200, 202):
+        sys.exit(f"Submitting the event got {response.status_code}: {response.text}")
+    return str(response.json()["delivery_id"])
 
 
 def follow(api: httpx2.Client, delivery_id: str, deadline: float) -> dict[str, Any]:
     reported = None
     while True:
-        delivery: dict[str, Any] = api.get(f"/deliveries/{delivery_id}").raise_for_status().json()
+        response = ask(
+            "Reading the delivery", lambda: api.get(f"/deliveries/{delivery_id}"), deadline
+        )
+        if response.status_code != 200:
+            sys.exit(f"Reading the delivery got {response.status_code}: {response.text[:200]}")
+        delivery: dict[str, Any] = response.json()
         if delivery["status"] in FINISHED:
             return delivery
         # Pending again after an attempt: the attempt failed, and the worker tries again later.
@@ -119,16 +137,24 @@ def main() -> int:
     say(f"Delivered after {delivery['attempt_count']} attempt(s), {took:.0f}s after starting.")
 
     if args.receiver:
+        # The receiver needs its token only where others can reach it, and an empty one would
+        # make an invalid header.
         token = os.environ.get("RECEIVER_TOKEN", "")
-        received = httpx2.get(
-            f"{args.receiver.rstrip('/')}/received",
-            headers={"Authorization": f"Bearer {token}"},
+        receiver = httpx2.Client(
+            base_url=args.receiver,
+            headers={"Authorization": f"Bearer {token}"} if token else {},
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
-        received.raise_for_status()
-        entry = received.json().get(delivery_id)
+        response = ask("Asking the receiver", lambda: receiver.get("/received"), deadline)
+        if response.status_code != 200:
+            sys.exit(f"Asking the receiver got {response.status_code}: {response.text[:200]}")
+        entry = response.json().get(delivery_id)
         if entry is None:
-            sys.exit("The receiver does not have the webhook, though the delivery says delivered.")
+            # The test receiver keeps what it received in memory, so a restart forgets it.
+            sys.exit(
+                "The receiver does not have the webhook, though the delivery says delivered, "
+                "unless the receiver restarted since."
+            )
         # More than once when an attempt that timed out still reached the receiver later.
         say(f"The receiver has it, received {entry['count']} time(s).")
     return 0

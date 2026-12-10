@@ -23,8 +23,11 @@ class Settings(BaseSettings):
     # (WEBHOOK_SECRETS, the password in DATABASE_URL) and error messages end up in logs.
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
-    database_url: PostgresDsn = PostgresDsn(
-        "postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks"
+    # Left out of the settings' repr, which tests and debuggers print: the URL holds the
+    # database's password. The secrets below are SecretStr, which prints as asterisks.
+    database_url: PostgresDsn = Field(
+        default=PostgresDsn("postgresql+psycopg://webhooks:webhooks@localhost:5433/webhooks"),
+        repr=False,
     )
     # Every wait on the database has a limit, so that a stuck lock, a slow statement or a busy
     # pool becomes a quick error that can be retried, instead of requests and workers piling up.

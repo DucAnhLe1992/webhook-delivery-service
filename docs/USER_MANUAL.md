@@ -283,6 +283,10 @@ requests in progress, 40 by default.
 Version 0.5.4.1 changes nothing at runtime: it adds a test that every new migration keeps the
 previous release working, and CI on Python 3.12.
 
+Version 0.5.4.2 changes one thing at runtime: the settings no longer print `DATABASE_URL`, whose
+password a failing test or a debugger would show. The migration test now finds every migration,
+whatever its file is called, and the smoke test rides out a restart.
+
 ## 3. Submitting events
 
 ### The request
@@ -473,10 +477,10 @@ sequenceDiagram
     end
 ```
 
-The relay sends the producer's API key with every request. On `503`, timeouts and network errors,
-it leaves the row unsent and tries again later with the same key. On `401`, `409`, `413` or
-`422`, it should alert someone: the key is wrong or revoked, or the producer has a bug. The row
-stays unsent in the meantime, so nothing is lost while it is fixed.
+The relay sends the producer's API key with every request. On `503` or another `5xx`, timeouts and
+network errors, it leaves the row unsent and tries again later with the same key. On `401`, `409`,
+`413` or `422`, it should alert someone: the key is wrong or revoked, or the producer has a bug.
+The row stays unsent in the meantime, so nothing is lost while it is fixed.
 
 ## 4. Tracking deliveries
 
