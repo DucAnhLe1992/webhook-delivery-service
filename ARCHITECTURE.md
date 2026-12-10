@@ -1118,7 +1118,8 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
    exceed `RETRY_MAX_DELAY_SECONDS`. With the defaults, retries go on for about a day while a worker
    runs. On the free deployment the worker sleeps with the service, and retries due meanwhile
    wait for it to wake: attempts are counted only when made, so the window stretches instead.
-6. **No ordering guarantee.** A retried event can arrive after a newer one.
+6. **No ordering guarantee.** A retried event can arrive after a newer one. CarRental numbers each
+   booking's events in commit order (`sequence`), so its receivers keep the newest.
 7. **Untrusted answers stay harmless.** The worker reads only the receiver's status code, and no
    answer can make it read a body, run out of memory or stop.
 8. **Authenticity.** Every webhook is signed over its ID, timestamp and body. A receiver that
@@ -1373,8 +1374,8 @@ webhook-signature: v1,<signature> v1,<signature with the next secret> ...
 
 ## Limitations and future work
 
-Milestone 5 is complete, and the service's features are frozen; next, producers such as
-CarRental use it. Known gaps:
+Milestone 5 is complete, and the service's features are frozen. Since milestone 6, CarRental's
+backend uses it, through a transactional outbox. Known gaps:
 
 - An idempotency key lasts as long as its delivery. Retention may not undercut
   `IDEMPOTENCY_WINDOW_DAYS`, but nothing stops a producer from retrying later than the window.

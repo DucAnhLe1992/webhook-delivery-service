@@ -3,9 +3,9 @@
 [![CI](https://github.com/DucAnhLe1992/webhook-delivery-service/actions/workflows/ci.yml/badge.svg)](https://github.com/DucAnhLe1992/webhook-delivery-service/actions/workflows/ci.yml)
 
 A Python service that accepts events from authenticated producer apps and reliably delivers them
-to a receiver as signed webhooks. It is built for apps such as
-[CarRental](https://github.com/DucAnhLe1992/CarRental), whose backend is to become its first real
-producer in the next milestone.
+to a receiver as signed webhooks. Its first producer is
+[CarRental](https://github.com/DucAnhLe1992/CarRental)'s backend, which records every booking
+change in a transactional outbox and relays it here (milestone 6).
 
 The focus is explicit, tested guarantees rather than the number of endpoints: what survives a
 crash, what can be repeated, and what happens when the receiver is slow, down or answers with an
@@ -223,7 +223,8 @@ how receivers should answer and drop duplicates.
    It cannot recall a request it already sent, though, so the receiver may get both.
 5. **Bounded retries:** at most `MAX_ATTEMPTS` attempts. With the defaults, the last one comes
    about a day after the first.
-6. **No ordering guarantee:** a retried event can arrive after a newer one.
+6. **No ordering guarantee:** a retried event can arrive after a newer one. A producer can number
+   its events, as CarRental does, so a receiver keeps the newest.
 7. **Authenticity:** every webhook is signed over its ID, timestamp and body. A receiver that
    checks the signature, the timestamp and the ID accepts genuine webhooks, and refuses forged,
    changed and replayed ones.
@@ -378,8 +379,8 @@ docs/                           user manual, deployment runbook and build histor
 
 ## Status
 
-Milestones 1 to 5.4.2 are done, and each is tagged (`milestone-1` to `milestone-5.4.2`). Milestone
-5 is complete, and the features are frozen.
+Milestones 1 to 6 are done, and each is tagged (`milestone-1` to `milestone-6`). The service's
+features are frozen since milestone 5; milestone 6 changed CarRental, not the service.
 
 - [x] **1. Send it now.** Direct delivery during the request, to learn what can go wrong.
 - [x] **2. Store before acknowledging.** `202` only after commit, `503` otherwise.
@@ -407,8 +408,10 @@ Milestones 1 to 5.4.2 are done, and each is tagged (`milestone-1` to `milestone-
 - [x] **5.4.2. Last review fixes.** After a fourth AI review, and the first deployment: a
   migration test that finds every migration and reads the functions `upgrade()` calls, a smoke
   test that rides out a restart, and settings that never print the database password.
-- [ ] **6. Producers.** CarRental publishes its booking events through a transactional outbox,
-  then Friendster.
+- [x] **6. CarRental, the first producer.** CarRental's backend records every booking change in a
+  transactional outbox, in the same transaction as the change, and a relay sends it here with the
+  event's id as the `Idempotency-Key`
+  ([CarRental#1](https://github.com/DucAnhLe1992/CarRental/pull/1)). Friendster may follow.
 
 Known limitations: one receiver with one set of secrets, no rate limits per producer, API keys that
 never expire, idempotency keys remembered only for a window, no pause for a receiver that is down,

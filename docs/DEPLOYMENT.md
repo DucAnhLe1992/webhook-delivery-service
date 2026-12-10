@@ -341,6 +341,13 @@ receiver and the webhook secret are the service's business. Then, for each event
 [the transactional outbox](USER_MANUAL.md#recommended-integration-the-transactional-outbox) shows
 how to never lose an event between the producer's database and this service.
 
+CarRental's backend does all of this with its outbox relay. On its own Render service, set
+`WEBHOOK_SERVICE_URL` to this service's address and `WEBHOOK_SERVICE_API_KEY` to the `carrental`
+producer's key, after running its migration 0008; its
+[README](https://github.com/DucAnhLe1992/CarRental#booking-events) has the details. Then book a
+car with Stripe's test card, and `GET /received` on the receiver shows `booking.created` and
+`booking.confirmed`.
+
 ## Beyond the free plans
 
 To keep the service awake and the worker sending at all times, as of December 2026:

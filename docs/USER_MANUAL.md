@@ -459,7 +459,7 @@ A producer such as CarRental should not call the service directly in its busines
 - **Calling inside its transaction:** locks are held during a network call.
 
 Instead, write the event to an outbox table in the same transaction as the business change, and
-let a small relay forward it:
+let a small relay forward it, holding no transaction open while it waits for the service:
 
 ```mermaid
 sequenceDiagram
@@ -470,17 +470,26 @@ sequenceDiagram
     B->>O: INSERT the event in the same transaction as the booking change
     Note over B,O: the booking and its event commit together, or not at all
     loop every few seconds
-        L->>O: SELECT unsent events FOR UPDATE SKIP LOCKED
-        L->>S: POST /deliveries with Idempotency-Key set to the outbox row ID
+        L->>O: claim due events: FOR UPDATE SKIP LOCKED, and a lease, in one statement
+        L->>S: POST /deliveries with Idempotency-Key set to the event's id
         S-->>L: 202
         L->>O: mark the event as sent
     end
 ```
 
-The relay sends the producer's API key with every request. On `503` or another `5xx`, timeouts and
-network errors, it leaves the row unsent and tries again later with the same key. On `401`, `409`,
-`413` or `422`, it should alert someone: the key is wrong or revoked, or the producer has a bug.
-The row stays unsent in the meantime, so nothing is lost while it is fixed.
+The event's id should be a random UUID rather than the row's number, which restarts if the table
+is ever recreated, and would reuse a key. The relay sends the producer's API key with every
+request. On `503` or another `5xx`, timeouts and network errors, it leaves the row unsent and
+tries again later with the same key. On `401`, `409`, `413` or `422`, it should alert someone:
+the key is wrong or revoked, or the producer has a bug. The row stays unsent in the meantime, so
+nothing is lost while it is fixed.
+
+CarRental's backend does exactly this ([CarRental#1](https://github.com/DucAnhLe1992/CarRental/pull/1)):
+`bookingEvents.ts` records each booking change in `outbox_events` inside its transaction, and
+`outboxRelay.ts` sends them. Its relay also stops a pass at the first sign of an outage, so the
+other events wait rather than fail one by one, and numbers each booking's events, so receivers can
+apply them in order. [Milestone 6](MILESTONES.md#milestone-6-carrental-the-first-producer) shows
+it with the service down, with an answer lost, and with events arriving out of order.
 
 ## 4. Tracking deliveries
 

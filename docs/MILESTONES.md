@@ -4,8 +4,9 @@ The service was built in four milestones, tightened in a pass called 4.1 after a
 assistant, Perplexity, then prepared to run for real in milestone 5: opened to several producers
 safely in 5.1, given a limit on every wait in 5.2, made observable and repairable in 5.3, fixed
 after a second AI review in 5.3.1, deployed on free plans in 5.4, checked again after a third
-review in 5.4.1, and after a fourth, and the first real deployment, in 5.4.2. The reviews were
-written by the AI assistant, not by people; each finding was checked against the code first.
+review in 5.4.1, and after a fourth, and the first real deployment, in 5.4.2. Milestone 6 then
+connected its first producer, CarRental. The reviews were written by the AI assistant, not by
+people; each finding was checked against the code first.
 Each milestone added a single guarantee, then ended with three experiments that broke the system on
 purpose. Each experiment's result explains why the next milestone was needed. This document records
 the steps, the questions and the answers.
@@ -27,6 +28,7 @@ For how the finished service works, see the [user manual](USER_MANUAL.md) and
 | [5.4. Deployment](#milestone-54-deployment) | `milestone-5.4` | A Docker image, the API and a worker in one container, a Render Blueprint, migrations run by CI before each deploy, a check that every connection has the database limits, a limit on requests in progress, a public-safe test receiver, Compose profiles, a smoke test, typed and audited code, 22 more tests | The service runs on the internet for free with every earlier guarantee intact, and a configuration that would weaken one, such as a pooled connection string, stops it with the fix in the message | Free hosting sleeps, so a retry waits for the next request; and stale bytecode can outlive a mutation |
 | [5.4.1. Review fixes](#milestone-541-review-fixes) | `milestone-5.4.1` | A test that reads every migration for operations that break the previous release, tests on Python 3.12 and 3.13, a warning when production was not migrated, Dependabot's first updates, documents rechecked against the providers and measured, 25 more tests | A migration that would break the release still running fails CI unless it says why it is safe, and the documents promise only what the free deployment delivers | A retry window counted in attempts survives a sleeping worker, where a deadline would fail deliveries nobody tried |
 | [5.4.2. Last review fixes](#milestone-542-last-review-fixes) | `milestone-5.4.2` | A migration test that finds migrations as Alembic does and reads the functions `upgrade()` calls, a smoke test that asks again through restarts, settings that never print the database password, the reviews named as AI reviews, 8 more tests | Every migration is checked whatever its file is called, and the one end-to-end check of the deployment rides out a restart | A lint sees shapes, not meaning: a new default passed it and failed 28 of the previous release's tests |
+| [6. CarRental, the first producer](#milestone-6-carrental-the-first-producer) | `milestone-6` | In CarRental: an outbox table written in each booking transaction, a relay that sends its events with their id as the `Idempotency-Key`, a startup check for the migration, 30 more tests | Every booking change becomes a webhook, at least once, and no booking waits for the delivery service | One booking's events can arrive out of order, so they carry a sequence |
 
 ## Milestone 1: send it now
 
@@ -1438,6 +1440,162 @@ test's rules; the gap was in how it chose its files, and it took making a migrat
 documented way to see it. Running things for real found the rest too, as the first deployment
 had: a password printed by a failing test, a header that could never be sent. Now milestone 6.
 
+## Milestone 6: CarRental, the first producer
+
+**Goal.** Make CarRental's backend the first real producer: every booking change becomes a
+webhook, without a booking ever waiting for this service, and without losing or inventing an
+event.
+
+**Why.** Milestones 1 to 5 built a service for producers like CarRental, and none used it. Every
+guarantee here starts at `202`: before that, the event is the producer's to keep. The user manual
+recommended a transactional outbox for that half; this milestone builds one, in TypeScript and
+PostgreSQL, in [CarRental#1](https://github.com/DucAnhLe1992/CarRental/pull/1). The service itself
+does not change: no code, no migration.
+
+**What was built,** in CarRental:
+
+- `outbox_events` (migration 0008): an event id (a random UUID), its type, the booking, the
+  payload, attempts, the next attempt, the time it was sent, the delivery's id and the last error,
+  with a partial index on the unsent events that are due.
+- `bookingEvents.ts`: `recordBookingEvent`, called inside every transaction that changes a
+  booking's status or dates, after the statement that locks or changes the booking's row:
+  `booking.created`, `booking.confirmed`, `booking.cancelled` with a reason and the refund's status,
+  and `booking.rescheduled` with the previous dates. The payload is the booking as that transaction
+  leaves it, with its car, and no names or emails.
+- `outboxRelay.ts` and `outboxRules.ts`: a relay in the web service's process, since Render's free
+  plan has no background workers. Every 2 seconds it claims up to 10 due events in one statement
+  (`FOR UPDATE SKIP LOCKED`, then a 120-second lease), and sends each outside any transaction, with
+  the event's id as the `Idempotency-Key`. A `202` marks it sent. A `5xx`, `408`, `429`, a refused
+  connection or no answer within 90 seconds is retried after 10 seconds, doubling up to an hour,
+  and ends the pass, so the other events wait instead of failing one by one; so does a refused key
+  or address. A refused event is logged as needing attention, and the others go on. No event is
+  ever dropped.
+- `server.ts`: the relay starts when `WEBHOOK_SERVICE_URL` and `WEBHOOK_SERVICE_API_KEY` are set,
+  sending the key over `https` only, except to the same machine, and following no redirect. The
+  server refuses to start without `outbox_events`, so a deploy whose migration did not run fails,
+  and the previous version keeps serving.
+- 30 tests: 7 unit tests for the relay's rules; 12 integration tests for the events, among them a
+  trigger that breaks the outbox, so that a booking is not made, a cancellation does not happen,
+  and Stripe's payment webhook gets a `500` and is sent again; 11 for the relay against a fake
+  delivery service. They pass on embedded PostgreSQL locally and on PostgreSQL 16 in CI.
+
+**Found while building.**
+
+| Finding | What changed |
+|---|---|
+| The relay's tests passed against a fake delivery service that answered a repeated `Idempotency-Key` with `200`. The real one answers `202` with `Idempotent-Replayed: true`, so the relay took every replay for a new delivery. Only experiment 2, run against the real service, showed it. | The relay reads the header, and the fake answers as the real service does. |
+| When the payment page could not be created, CarRental cancelled the booking with a single `UPDATE`, outside any transaction. An outbox needs every change to run in a transaction the event can join. | It runs in a transaction, with its event. |
+| Several transitions can run without changing anything: Stripe sending an event again, a checkout session expiring after the booking moved to a new one, a second cancel, a reschedule to the same dates, a payment for a booking already cancelled. An event for each would report changes that never happened. | Each records its event only when its `UPDATE` changed a row, or the status really changed. |
+| The time an event happened, its transaction's start, is not in commit order: a transaction that waited for a booking's lock started before the one it waited for committed. | Events carry `sequence`, the outbox id, drawn after the lock. Receivers order by it, not by `occurredAt`. |
+| `fetch` refuses some ports outright, such as 1, with "bad port": a test meant to show a refused connection showed something else. | The test uses a port that was just freed. |
+
+**Decided against.**
+
+- **Calling the service from the request.** See experiment 1.
+- **Holding a transaction open while sending,** with `FOR UPDATE` until the answer. A request can
+  take 90 seconds while a free service wakes, holding a pooled connection and the row's lock all
+  that time. The lease protects the event as well, with no transaction.
+- **`LISTEN`/`NOTIFY` to wake the relay at once.** It needs a connection kept for the session,
+  which Neon's pooled endpoint, PgBouncer in transaction mode, does not keep. Polling every 2
+  seconds keeps CarRental's database awake while the backend is, up to 15 minutes after the last
+  request: at the smallest size, about 0.06 compute-hours per visit, of the free plan's 100 a month.
+- **Keeping a booking's events in order in the relay.** The service may still reorder them on a
+  retry, and an event that keeps failing would hold back its booking's later ones forever. See
+  experiment 3.
+- **Giving up on an event,** after some attempts, or once the service's 7-day idempotency window
+  has passed. A lost event is worse than a late one, and a resend after the window still carries
+  the same `eventId`.
+- **Purging sent events.** About 1 KB per booking change; a purge can come with traffic.
+- **Refund events,** `booking.refund_succeeded` and `booking.refund_failed`. Three more places
+  change a refund's status, for the same pattern; left out to keep the milestone short.
+
+**Experiments.** Each runs CarRental's app, with Stripe's API mocked, against the delivery
+service, a worker and the test receiver, all real and local; the worker retries after about 5
+seconds instead of 10.
+
+1. **Book while the service is down.** Start the receiver and a worker, but not the API. Start the
+   relay with a 4-second base delay, book a car, wait 9 seconds, then start the API:
+
+   ```text
+   21:40:56 Booking 1 answered 201 in 47 ms; the delivery service is down.
+   21:40:57   [Outbox] Could not send booking.created for booking 1 (event 32f55c90-…, attempt 1): fetch failed: connect ECONNREFUSED 127.0.0.1:8107. Trying again in 4 s.
+   21:41:01   [Outbox] Could not send booking.created for booking 1 (event 32f55c90-…, attempt 2): fetch failed: connect ECONNREFUSED 127.0.0.1:8107. Trying again in 8 s.
+   21:41:06 The delivery service is up again.
+   21:41:09   [Outbox] Sent booking.created for booking 1 (event 32f55c90-…, attempt 3) as delivery 43b65e56-2358-4c2d-8f50-063f3b765551.
+   21:41:10 The receiver got booking.created from carrental-exp182157, sequence 1, 1 time(s), as 43b65e56-2358-4c2d-8f50-063f3b765551.
+   ```
+
+   *Why does a booking not wait for the delivery service, and why is calling it right after the
+   commit not enough?*
+
+   Because the booking is the business, and the event only reports it. Waiting would make
+   bookings only as available as both services together: on the free plan, the delivery service
+   sleeps and takes about a minute to wake, so a booking would take a minute, and an outage of the
+   service that reports bookings would stop bookings. Calling right after the commit avoids the
+   wait, but not the loss. The commit and the call are two writes to two systems, a dual write,
+   and nothing makes them happen together: a crash, a deploy or an outage between them loses the
+   event for good, and a call before the commit can report a booking that then rolls back. The
+   outbox makes the event part of the commit, one write that happens or does not, and leaves the
+   sending to a job that can be repeated for as long as it takes. The price is the delay, here
+   12.7 seconds while the service was down, and delivery at least once rather than exactly once.
+
+2. **Lose the answer.** With everything up, book a car, and let the relay send its event with a
+   `fetch` that makes the request and then fails, as when the connection drops after the service
+   stored the event, but before its answer arrives. Then run the relay again:
+
+   ```text
+   21:41:11   [Outbox] Could not send booking.created for booking 1 (event 9245c266-…, attempt 1): fetch failed: other side closed. Trying again in 10 s.
+   21:41:11 The delivery service has 1 delivery for this Idempotency-Key: 27cbd507-74cb-49c4-81a8-bf430d4d4f9f, pending.
+   21:41:11   [Outbox] Sent booking.created for booking 1 (event 9245c266-…, attempt 2) as delivery 27cbd507-74cb-49c4-81a8-bf430d4d4f9f, which the service already had.
+   21:41:15 Deliveries for the key: 1. The receiver got it 1 time(s), as 27cbd507-74cb-49c4-81a8-bf430d4d4f9f.
+   ```
+
+   *The relay sent the event twice. Why did the receiver get one webhook, and what made that
+   happen?*
+
+   The second request carried the same `Idempotency-Key`, the event's UUID, so the service did not
+   store a second delivery: it found the first, and returned it with `Idempotent-Replayed: true`.
+   One delivery is one webhook, with one `webhook-id`. Each hop drops repeats by the identifier the
+   hop before it keeps stable: the outbox's `event_id` becomes the `Idempotency-Key`, which maps to
+   one `delivery_id`, which is the `webhook-id`; see [Three hops, three
+   identifiers](#three-hops-three-identifiers). The relay has to resend, because a lost answer
+   looks exactly like a lost request; the key makes resending safe. It has two limits. The service
+   remembers a key for its idempotency window, 7 days, while the relay never gives up: a resend
+   after a longer outage would make a second delivery, with a new `webhook-id`, which a receiver
+   can still recognize by `data.eventId`. And the key is a UUID rather than the row's number,
+   which restarts if the table is recreated or a backup restored: a reused number within the window
+   would be refused with `409`, or taken for a repeat.
+
+3. **Deliver out of order.** Put the receiver in `error` mode, book a car and relay its event. Once
+   attempt 1 has failed, put the receiver back in `ok` mode, cancel the booking and relay that:
+
+   ```text
+   +1.1 s booking.created (sequence 1): attempt 1 got HTTP 500; the service will retry in about 5 s.
+   +1.1 s The receiver works again. The customer cancels.
+   +2.0 s the receiver got booking.cancelled, sequence 2
+   +6.2 s the receiver got booking.created, sequence 1
+   ```
+
+   *The receiver got `booking.cancelled` before `booking.created`. How should it apply them, and why
+   do the relay and the service not keep the order?*
+
+   By `sequence`, for each booking: keep the highest seen, and ignore an event with a lower one.
+   Each event carries the whole booking as its change left it, so the newest is all a receiver
+   needs: after `booking.cancelled`, the late `booking.created` tells it nothing new. Keeping the
+   order end to end would block every hop on the slowest event: the relay holding a booking's
+   later events while an earlier one fails, the service delivering one event per booking at a time
+   and waiting out every retry. One receiver error would delay everything after it, and an event
+   that never succeeds would stop its booking for good. A number costs nothing. It must be the
+   sequence and not `occurredAt`: the time is when the transaction started, and a transaction that
+   waited for the booking's lock can start before the one it waited for commits. The id is drawn
+   after the lock, so it follows the commits.
+
+**Lesson.** The outbox turns "do two things at once", which cannot be done across two systems,
+into "write one thing, then send it at least once": a problem this service already solves, with
+retries and an idempotency key. And a fake holds only what you believe: the relay's tests agreed
+with a fake about a status code the real service never sends, and one run against the real
+service found it.
+
 ## Three hops, three identifiers
 
 An event crosses three hops, and each one can repeat. Each hop has its own identifier that makes
@@ -1469,11 +1627,10 @@ may resend, replays included. A replay is the service resending on purpose, and 
 
 ## What comes next
 
-Milestone 5 is complete: the service is trustworthy, bounded, observable, repairable, and
-deployed. Its features are frozen. Next, CarRental publishes its booking events through a
-transactional outbox, as described in the
-[user manual](USER_MANUAL.md#recommended-integration-the-transactional-outbox) and in
-[Connecting a producer](DEPLOYMENT.md#connecting-a-producer), and Friendster after it.
+Milestone 5 made the service trustworthy, bounded, observable, repairable, and deployed, and
+froze its features. Milestone 6 gave it its first producer: CarRental's bookings now arrive as
+webhooks. Friendster could follow as a second producer, with the same outbox; a short recording
+of a real booking becoming a webhook would show the whole path to someone who cannot try it.
 
 ## Revisiting a milestone
 
